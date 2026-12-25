@@ -124,3 +124,27 @@ private func pose(_ x: Float, at time: TimeInterval = 0) -> Pose {
     let walked = rig.apply(pose(1))
     #expect(simd_distance(walked.position - turned.position, turned.rotation.act([1, 0, 0])) < 1e-5)
 }
+
+@Test func lensKitKeepsOrderAndLimits() {
+    var kit = LensKit()
+    kit.add(27, suggested: LensKit.common)
+    #expect(kit.shown == [18, 24, 27, 35, 50, 85] && kit.custom == [27])
+    kit.add(135, suggested: LensKit.common)
+    #expect(kit.custom == [27] && kit.shown.last == 135)
+    kit.add(500, suggested: [])
+    #expect(!kit.custom.contains(500))
+    kit.toggle(14)
+    #expect(kit.isFull)
+    kit.toggle(100)
+    #expect(!kit.shown.contains(100))
+    kit.remove(custom: 27)
+    #expect(kit.custom.isEmpty && !kit.shown.contains(27))
+    for lens in kit.shown { kit.toggle(lens) }
+    #expect(kit.shown.count == 1)
+}
+
+@Test func fieldOfViewGivesPhoneMakersFocalLength() throws {
+    // A 24 mm equivalent 4:3 camera sees about 71.6 degrees across.
+    #expect(abs(try #require(BuiltInLens.equivalent(horizontalDegrees: 71.6)) - 24) < 0.1)
+    #expect(BuiltInLens.equivalent(horizontalDegrees: 0) == nil)
+}

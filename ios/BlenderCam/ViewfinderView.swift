@@ -7,6 +7,7 @@ struct ViewfinderView: View {
     @State private var isWide = true
     @State private var panel: Panel?
     @State private var showsTakes = false
+    @State private var showsSettings = false
 
     var body: some View {
         ZStack {
@@ -30,6 +31,7 @@ struct ViewfinderView: View {
         .overlay(alignment: .bottom) { bottomControl.padding(.bottom, isWide ? 10 : 110).padding(.horizontal, isWide ? 90 : 70) }
         .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { isWide = $0 }
         .sheet(isPresented: $showsTakes) { TakesView() }
+        .sheet(isPresented: $showsSettings) { SettingsView() }
         .persistentSystemOverlays(.hidden)
         .statusBarHidden()
         .sensoryFeedback(.selection, trigger: model.isLocked)
@@ -39,6 +41,7 @@ struct ViewfinderView: View {
             case "movement": panel = .movement
             case "focus": panel = .focus
             case "takes": showsTakes = true
+            case "settings", "lenses": showsSettings = true
             case "reposition": model.isRepositioning = true
             default: break
             }
@@ -112,7 +115,10 @@ struct ViewfinderView: View {
     private var shutterRail: some View {
         let layout = isWide ? AnyLayout(VStackLayout(spacing: 26)) : AnyLayout(HStackLayout(spacing: 40))
         return layout {
-            SettingsMenu()
+            Button { showsSettings = true } label: { RoundIcon("gearshape.fill") }
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("settings")
+                .disabled(model.recording != .off)
             ShutterButton()
             Button { showsTakes = true } label: { RoundIcon("film.stack") }
                 .accessibilityLabel("Takes")
@@ -162,54 +168,6 @@ private struct ShutterButton: View {
     }
 }
 
-private struct SettingsMenu: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        @Bindable var model = model
-        Menu {
-            Section("Recording") {
-                Toggle("Record Sound", systemImage: "mic", isOn: $model.recordsAudio)
-                Picker("Countdown", systemImage: "timer", selection: $model.countdown) {
-                    Text("Off").tag(0)
-                    ForEach([3, 5, 10], id: \.self) { Text("\($0) seconds").tag($0) }
-                }
-                .pickerStyle(.menu)
-                Picker("Start At", systemImage: "backward.end", selection: $model.startsAtCurrentFrame) {
-                    Text("Scene start").tag(false)
-                    Text("Current frame").tag(true)
-                }
-                .pickerStyle(.menu)
-            }
-            Section("Picture") {
-                Menu("Guides", systemImage: "grid") {
-                    Toggle("Grid", isOn: $model.guides.thirds)
-                    Toggle("Level", isOn: $model.guides.level)
-                    Toggle("Safe Areas", isOn: $model.guides.safeAreas)
-                    Picker("Frame", selection: $model.guides.mask) {
-                        ForEach(Guides.Mask.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.menu)
-                }
-                Picker("Shading", systemImage: "circle.lefthalf.filled",
-                       selection: Binding { model.scene.shading ?? "SOLID" } set: { model.setShading($0) }) {
-                    Text("Solid").tag("SOLID")
-                    Text("Material Preview").tag("MATERIAL")
-                    Text("Rendered").tag("RENDERED")
-                }
-                .pickerStyle(.menu)
-                Picker("Quality", systemImage: "sparkles.tv", selection: $model.quality) {
-                    ForEach(StreamQuality.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.menu)
-            }
-            Button("Unpair", systemImage: "xmark.circle", role: .destructive) { model.forget() }
-        } label: { RoundIcon("gearshape.fill") }
-            .accessibilityLabel("Settings")
-            .disabled(model.recording != .off)
-    }
-}
-
 private struct SpotsMenu: View {
     @Environment(AppModel.self) private var model
 
@@ -239,7 +197,7 @@ private struct LensControl: View {
     @Environment(AppModel.self) private var model
     @State private var dragStart: Double?
     @State private var showsDial = false
-    private let presets: [Double] = [18, 24, 35, 50, 85]
+    private var presets: [Double] { model.lensKit.shown.map(Double.init) }
     private let pointsPerDoubling = 130.0
 
     var body: some View {
@@ -288,6 +246,7 @@ private struct LensControl: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(label(preset)) millimeter lens")
                 .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                .accessibilityIdentifier("viewfinder-lens-\(label(preset))")
             }
         }
         .padding(.horizontal, 8)
@@ -301,7 +260,7 @@ private struct LensControl: View {
                 .foregroundStyle(.yellow)
             Canvas { context, size in
                 let middle = size.width / 2
-                for tick in stride(from: 12.0, through: 200, by: 1) where tick < 50 || tick.truncatingRemainder(dividingBy: 5) == 0 {
+                for tick in stride(from: 12.0, through: 200, by: 1) where tick < 50 || tick.truncatingRemainder(dividingBy: 5) == 0 || presets.contains(tick) {
                     let x = middle + log2(tick / lens) * pointsPerDoubling
                     guard x > 0, x < size.width else { continue }
                     let isPreset = presets.contains(tick)

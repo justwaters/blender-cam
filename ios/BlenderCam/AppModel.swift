@@ -46,6 +46,7 @@ final class AppModel {
             poses.setLevel(guides.level)
         }
     }
+    var lensKit = LensKit.load() { didSet { lensKit.save() } }
     /// How far the camera travels for each metre the device does.
     var movementScale = UserDefaults.standard.object(forKey: "movementScale") as? Double ?? 1 {
         didSet { UserDefaults.standard.set(movementScale, forKey: "movementScale"); updateMovement() }

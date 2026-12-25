@@ -48,6 +48,8 @@ Choose your device and run.
 - **Camera name:** switches between the scene's cameras.
 - **Settings:** sound, countdown, grid, level, safe areas, frame shapes, viewport shading and picture
   quality.
+- **Settings > Focal Lengths:** choose up to 8 focal lengths for the viewfinder. The app suggests the ones
+  that match your device's own cameras, and you can add any length from 12 to 200 mm.
 
 **Takes**
 
