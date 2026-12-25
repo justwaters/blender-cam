@@ -8,10 +8,13 @@ Use an iPhone or iPad as a tracked virtual camera in Blender. Walk 1 ft and the 
 
 **Blender add-on (4.2 or newer)**
 
-    blender --command extension build --source-dir addon/blendercam --output-dir dist
+Download `blendercam-<version>.zip` from the [latest release](https://github.com/justwaters/blender-cam/releases/latest).
+In Blender, open Preferences > Get Extensions, choose Install from Disk in the top-right menu, and pick the zip.
+Use the same version of the app and the add-on.
 
-Create `dist` first if it doesn't exist. In Blender, open Preferences > Get Extensions, choose
-Install from Disk in the top-right menu, and pick the zip.
+To build it yourself, create a `dist` folder and run:
+
+    blender --command extension build --source-dir addon/blendercam --output-dir dist
 
 **App (iOS or iPadOS 17 or newer)**, with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
 
