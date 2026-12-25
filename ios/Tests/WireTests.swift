@@ -206,6 +206,14 @@ private func viewPayload(spread: Float, width: UInt16 = 0, height: UInt16 = 0, c
     #expect(color(partly, 270, 280, width: 400) == [0, 0, 0, 0])
 }
 
+@Test func rejectsMasksOfTheWrongSize() throws {
+    let huge = Data(count: 50_000_000)
+    #expect(try PersonView(payload: viewPayload(spread: 0.6, width: 4, height: 2, cover: huge)) == nil)
+    #expect(try PersonView(payload: viewPayload(spread: 0.6, width: 4, height: 2, cover: Data(count: 9))) == nil)
+    #expect(try PersonView(payload: viewPayload(spread: 0.6, width: 4, height: 2, cover: Data(count: 7))) == nil)
+    #expect(try PersonView(payload: viewPayload(spread: 0.6, width: 4, height: 2, cover: Data(count: 8)))?.cover.count == 8)
+}
+
 @Test func greenScreenTurnsWithTheDevice() throws {
     let screen = try #require(GreenScreen())
     // Upright, the left edge of the sensor's picture is at the top, so the head at its top is on the right.

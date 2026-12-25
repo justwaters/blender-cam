@@ -75,6 +75,8 @@ Green Screen Key node in the card's material. To put the person at another dista
 location and scale by the same factor. With depth of field on, use Distance, because a card right in front
 of the camera is out of focus.
 
+Footage is sent to Blender **unencrypted**, so film people only on a network you trust.
+
 Footage is saved in a `blendercam_footage` folder next to your .blend file. If you haven't saved the file
 yet, it goes in the add-on's own folder, so save first. Expect up to about 200 MB per minute.
 

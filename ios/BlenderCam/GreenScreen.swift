@@ -1,3 +1,4 @@
+import Compression
 import Metal
 import QuartzCore
 import UIKit
@@ -61,9 +62,17 @@ struct PersonView: Sendable {
         spread = Double(Float(bitPattern: number(4..<8)))
         guard spread.isFinite, spread > 0 else { return nil }
         let size = (Int(number(8..<10)), Int(number(10..<12)))
-        guard size.0 > 0, size.1 > 0, size.0 <= 4096, size.1 <= 4096 else { return }
-        guard let data = try? (Data(payload.dropFirst(12)) as NSData).decompressed(using: .zlib) as Data,
-              data.count == size.0 * size.1 else { return nil }
+        guard size.0 > 0, size.1 > 0, size.0 <= 1024, size.1 <= 1024 else { return }
+        // Never unpacks more than the size it announced, plus one byte that shows there was more.
+        let expected = size.0 * size.1
+        let packed = [UInt8](payload.dropFirst(12))
+        var data = Data(count: expected + 1)
+        let count = data.withUnsafeMutableBytes { target in
+            compression_decode_buffer(target.bindMemory(to: UInt8.self).baseAddress!, expected + 1,
+                                      packed, packed.count, nil, COMPRESSION_ZLIB)
+        }
+        guard count == expected else { return nil }
+        data.removeLast()
         (width, height, cover) = (size.0, size.1, data)
     }
 }
