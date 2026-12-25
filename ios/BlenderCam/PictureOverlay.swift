@@ -62,6 +62,7 @@ struct PictureOverlay: View {
                 }
                 .accessibilityLabel("Live view")
                 .accessibilityHint("Tap to focus")
+                if model.isRepositioning, model.hasPicture { RepositionSurface(model: model, picture: picture) }
                 if model.hasPicture { guides(picture, frame).allowsHitTesting(false) }
                 if let point = model.focusPoint {
                     FocusBox()
@@ -95,6 +96,79 @@ struct PictureOverlay: View {
             .stroke(.white.opacity(0.5), style: StrokeStyle(lineWidth: 0.7, dash: [5, 4]))
         }
         if model.guides.level { LevelLine().position(x: frame.midX, y: frame.midY) }
+    }
+}
+
+/// One or two fingers drag, pinch and twist at the same time, which SwiftUI's gestures can't do together
+/// without losing track of the point between the fingers.
+private struct RepositionSurface: UIViewRepresentable {
+    let model: AppModel
+    let picture: CGRect
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isMultipleTouchEnabled = true
+        view.isAccessibilityElement = true
+        view.accessibilityLabel = "Reposition"
+        view.accessibilityHint = "Drag to move, pinch to go closer, twist to turn"
+        let coordinator = context.coordinator
+        let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.pan))
+        pan.maximumNumberOfTouches = 2
+        for recognizer in [pan, UIPinchGestureRecognizer(target: coordinator, action: #selector(Coordinator.pinch)),
+                           UIRotationGestureRecognizer(target: coordinator, action: #selector(Coordinator.twist))] {
+            recognizer.delegate = coordinator
+            view.addGestureRecognizer(recognizer)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { context.coordinator.picture = picture }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private let model: AppModel
+        var picture = CGRect.zero
+        private var active = 0
+
+        init(model: AppModel) { self.model = model }
+
+        func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool { true }
+
+        /// Asks for the distance once, when the first finger starts moving.
+        private func track(_ gesture: UIGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                active += 1
+                guard active == 1, picture.width > 0 else { return }
+                let point = gesture.location(in: gesture.view)
+                model.beginReposition(at: CGPoint(x: (point.x - picture.minX) / picture.width,
+                                                  y: (point.y - picture.minY) / picture.height))
+            case .ended, .cancelled, .failed: active = max(0, active - 1)
+            default: break
+            }
+        }
+
+        @objc func pan(_ gesture: UIPanGestureRecognizer) {
+            track(gesture)
+            let moved = gesture.translation(in: gesture.view)
+            gesture.setTranslation(.zero, in: gesture.view)
+            guard gesture.state == .changed, picture.width > 0 else { return }
+            model.reposition(drag: CGSize(width: moved.x / picture.width, height: moved.y / picture.width))
+        }
+
+        @objc func pinch(_ gesture: UIPinchGestureRecognizer) {
+            track(gesture)
+            if gesture.state == .changed { model.reposition(zoom: gesture.scale) }
+            gesture.scale = 1
+        }
+
+        @objc func twist(_ gesture: UIRotationGestureRecognizer) {
+            track(gesture)
+            if gesture.state == .changed { model.reposition(twist: gesture.rotation) }
+            gesture.rotation = 0
+        }
     }
 }
 

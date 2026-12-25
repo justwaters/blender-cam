@@ -40,11 +40,12 @@ ends the connection. Traffic is signed but **not encrypted**.
 ## JSON messages after pairing
 
 - App: `{"t":"quality","value":"low"|"medium"|"high"}`, `{"t":"ping"}` (every second)
-- App, ignored during a take except `focus`: `focus` (`x`, `y` from 0 to 1, from the top left), `dof` (`on`),
+- App, ignored during a take except `focus`: `focus` (`x`, `y` from 0 to 1, from the top left), `depth` (`x`, `y`), `dof` (`on`),
   `camera` (`name`), `shading` (`value`), `spot-save`, `spot-go` and `spot-delete` (`id`), `take-play`,
   `take-stop`, `take-use` and `take-delete` (`take`), `take-star` (`take`, `on`), `take-rename` (`take`, `name`)
 - Add-on: `state` (problem, camera, lens, dof, fstop, focus in metres, shading), `library` (cameras, spots,
   takes, playing), `focus` (`from` and `to` in metres; the app makes the move so that it gets recorded),
+  `depth` (`distance` in metres to what's at that point, `spread`: width of the view per metre of distance),
   `notice` (`text` to show), `{"t":"pong"}`
 
 ## Recording

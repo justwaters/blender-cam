@@ -14,6 +14,8 @@ struct MotionRig: Sendable {
     private var lastRaw: SIMD3<Double>?
     private var lastTime = 0.0
     private var travelled = SIMD3<Double>.zero
+    /// How far the user has turned the scene with their fingers, around the vertical axis.
+    private var heading = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
     // Two filters in a row, which starts and stops moves gently instead of only blurring them.
     private var positions = (SIMD3<Double>.zero, SIMD3<Double>.zero)
     private var rotations = (simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), simd_quatf(ix: 0, iy: 0, iz: 0, r: 1))
@@ -21,7 +23,26 @@ struct MotionRig: Sendable {
     init() {}
 
     /// Tracking restarted with a new origin.
-    mutating func reset() { lastRaw = nil }
+    mutating func reset() {
+        lastRaw = nil
+        heading = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+    }
+
+    /// Moves the user's place in the scene. Smoothing doesn't apply, so the picture stays under the fingers.
+    mutating func reposition(_ move: Reposition) {
+        guard lastRaw != nil else { return }
+        let view = simd_quatd(rotations.1)
+        let ahead = view.act([0, 0, -1])
+        let shift = view.act([move.right, move.up, 0]) + ahead * move.forward
+        let turn = simd_quatd(angle: move.turn, axis: [0, 1, 0])
+        let pivot = positions.1 + shift + ahead * move.distance
+        func moved(_ point: SIMD3<Double>) -> SIMD3<Double> { pivot + turn.act(point + shift - pivot) }
+        travelled = moved(travelled)
+        positions = (moved(positions.0), moved(positions.1))
+        heading = (turn * heading).normalized
+        let turned = simd_quatf(turn)
+        rotations = ((turned * rotations.0).normalized, (turned * rotations.1).normalized)
+    }
 
     /// Adds up scaled steps, so changing the scale or lock never makes the camera jump.
     mutating func apply(_ pose: Pose) -> Pose {
@@ -34,7 +55,8 @@ struct MotionRig: Sendable {
             rotations = (pose.rotation, pose.rotation)
             return pose
         }
-        travelled += (raw - previous) * (isLocked ? 0 : scale)
+        travelled += heading.act(raw - previous) * (isLocked ? 0 : scale)
+        let facing = simd_quatf(heading) * pose.rotation
         lastRaw = raw
         let elapsed = max(0, pose.time - lastTime)
         lastTime = pose.time
@@ -46,14 +68,33 @@ struct MotionRig: Sendable {
         var result = pose
         result.position = SIMD3<Float>(positions.1)
         if share < 1 {
-            rotations.0 = simd_slerp(rotations.0, pose.rotation, Float(share))
+            rotations.0 = simd_slerp(rotations.0, facing, Float(share))
             rotations.1 = simd_slerp(rotations.1, rotations.0, Float(share))
             result.rotation = rotations.1
         } else {
-            rotations = (pose.rotation, pose.rotation)
+            rotations = (facing, facing)
+            result.rotation = facing
         }
         return result
     }
+}
+
+/// A step of the reposition gestures, in metres and radians as seen from the camera.
+struct Reposition: Sendable {
+    var right = 0.0
+    var up = 0.0
+    var forward = 0.0
+    /// Anticlockwise from above, around the point `distance` ahead.
+    var turn = 0.0
+    var distance = 0.0
+}
+
+private extension simd_quatd {
+    init(_ q: simd_quatf) { self.init(vector: SIMD4<Double>(q.vector)) }
+}
+
+private extension simd_quatf {
+    init(_ q: simd_quatd) { self.init(vector: SIMD4<Float>(q.vector)) }
 }
 
 /// A smooth move from one focus distance to another, in metres.

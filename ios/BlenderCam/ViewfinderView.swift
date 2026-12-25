@@ -39,6 +39,7 @@ struct ViewfinderView: View {
             case "movement": panel = .movement
             case "focus": panel = .focus
             case "takes": showsTakes = true
+            case "reposition": model.isRepositioning = true
             default: break
             }
         }
@@ -64,6 +65,13 @@ struct ViewfinderView: View {
                     .background(.black.opacity(0.65), in: .capsule)
             }
             .foregroundStyle(.white)
+        } else if model.isRepositioning {
+            HStack(spacing: 14) {
+                Text("Drag to move · Pinch to go closer · Twist to turn")
+                Button("Done") { model.isRepositioning = false }.fontWeight(.semibold).foregroundStyle(.yellow)
+            }
+            .font(.subheadline).padding(.horizontal, 18).frame(minHeight: 46)
+            .background(.black.opacity(0.65), in: .capsule)
         } else {
             switch panel {
             case .movement: MovementPanel()
@@ -85,6 +93,8 @@ struct ViewfinderView: View {
                 }
             }
             panelButton(.focus, "Focus", isActive: model.scene.dof == true) { RoundIcon("camera.aperture", tint: $0) }
+            RoundToggle(isOn: $model.isRepositioning, on: "hand.draw.fill", off: "hand.draw", label: "Reposition")
+                .disabled(!model.hasPicture || model.recording != .off || model.library.playing != nil)
             SpotsMenu().disabled(model.recording != .off)
         }
     }

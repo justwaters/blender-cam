@@ -272,6 +272,12 @@ class Session:
             dof.focus_object = None
             dof.use_dof = True
             self.server.send_json(client, reply)  # The app moves the focus, so a pull gets recorded.
+        elif kind == "depth":  # Lets the scene follow the user's fingers while they reposition it.
+            frame = camera.data.view_frame(scene=scene)
+            distance = focus_distance(scene, camera, float(event["x"]), float(event["y"]))
+            self.server.send_json(client, {
+                "t": "depth", "spread": (frame[0] - frame[3]).length / max(1e-6, -frame[0].z),
+                "distance": (distance or camera.data.dof.focus_distance) * scene.unit_settings.scale_length})
         elif kind == "dof":
             camera.data.dof.use_dof = bool(event.get("on"))
         elif kind == "spot-save":

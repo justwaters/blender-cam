@@ -35,6 +35,8 @@ enum LinkEvent: Sendable {
     case state(SceneState)
     case library(Library)
     case focus(FocusPull)
+    /// What's under the fingers: how far away it is, and how wide the view is per metre of distance.
+    case depth(Double, spread: Double)
     case notice(String)
     case busy(Bool)
     case frame(CGImage, delay: TimeInterval?)
@@ -273,6 +275,10 @@ final class Link: @unchecked Sendable {
         case "focus" where ready:
             if let to = message["to"] as? Double, to > 0 {
                 onEvent(.focus(FocusPull(from: Float(message["from"] as? Double ?? 0), to: Float(to))))
+            }
+        case "depth" where ready:
+            if let distance = message["distance"] as? Double, let spread = message["spread"] as? Double, distance > 0, spread > 0 {
+                onEvent(.depth(distance, spread: spread))
             }
         case "notice" where ready:
             onEvent(.notice(message["text"] as? String ?? ""))

@@ -1,6 +1,5 @@
 import AVFoundation
 import SwiftUI
-import VisionKit
 
 struct PairView: View {
     @Environment(AppModel.self) private var model
@@ -29,7 +28,7 @@ struct PairView: View {
 
     @ViewBuilder private var scanner: some View {
         Group {
-            if !DataScannerViewController.isSupported {
+            if AVCaptureDevice.default(for: .video) == nil {
                 ContentUnavailableView("No Camera Here", systemImage: "qrcode.viewfinder",
                                        description: Text("This device can't scan codes."))
             } else if access == .authorized {
@@ -66,33 +65,69 @@ struct PairView: View {
     }
 }
 
-private struct CodeScanner: UIViewControllerRepresentable {
+/// Uses AVFoundation because VisionKit's scanner needs an A12 chip or newer.
+private struct CodeScanner: UIViewRepresentable {
     let onCode: (String) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode) }
+    func makeUIView(context: Context) -> Preview { Preview(onCode: onCode) }
+    func updateUIView(_ view: Preview, context: Context) {}
+    static func dismantleUIView(_ view: Preview, coordinator: ()) { view.stop() }
 
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
-                                                isHighlightingEnabled: true)
-        scanner.delegate = context.coordinator
-        return scanner
-    }
+    final class Preview: UIView, AVCaptureMetadataOutputObjectsDelegate {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        private var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        private let onCode: (String) -> Void
+        private let session = AVCaptureSession()
+        /// Starting and stopping block, so they stay off the main thread and in order.
+        private let queue = DispatchQueue(label: "blendercam.scanner")
+        private var rotation: AVCaptureDevice.RotationCoordinator?
+        private var observer: NSKeyValueObservation?
+        private var lastCode: String?
 
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {
-        try? scanner.startScanning()
-    }
+        init(onCode: @escaping (String) -> Void) {
+            self.onCode = onCode
+            super.init(frame: .zero)
+            preview.videoGravity = .resizeAspectFill
+            preview.session = session
+            let output = AVCaptureMetadataOutput()
+            guard let camera = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: camera),
+                  session.canAddInput(input), session.canAddOutput(output) else { return }
+            session.addInput(input)
+            session.addOutput(output)
+            guard output.availableMetadataObjectTypes.contains(.qr) else { return }
+            output.metadataObjectTypes = [.qr]
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: preview)
+            self.rotation = rotation
+            observer = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: .initial) { [weak self] _, _ in
+                Task { @MainActor in self?.level() }
+            }
+            nonisolated(unsafe) let session = session
+            queue.async { session.startRunning() }
+        }
 
-    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
-        scanner.stopScanning()
-    }
+        required init?(coder: NSCoder) { fatalError("Not used from a storyboard") }
 
-    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        let onCode: (String) -> Void
-        init(onCode: @escaping (String) -> Void) { self.onCode = onCode }
+        private func level() {
+            guard let angle = rotation?.videoRotationAngleForHorizonLevelPreview,
+                  let connection = preview.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+            connection.videoRotationAngle = angle
+        }
 
-        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
-            for case .barcode(let code) in items {
-                if let text = code.payloadStringValue { return onCode(text) }
+        /// Tracking needs the camera next.
+        func stop() {
+            nonisolated(unsafe) let session = session
+            queue.async { session.stopRunning() }
+        }
+
+        nonisolated func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject],
+                                        from connection: AVCaptureConnection) {
+            guard let text = objects.lazy.compactMap({ ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }).first
+            else { return }
+            MainActor.assumeIsolated {  // Delivered on the main queue, many times a second.
+                guard text != lastCode else { return }
+                lastCode = text
+                onCode(text)
             }
         }
     }

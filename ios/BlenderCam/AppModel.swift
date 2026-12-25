@@ -193,6 +193,8 @@ final class AppModel {
             library = new
         case .focus(let pull):
             tracker?.pullFocus(pull)
+        case .depth(let distance, let spread):
+            reach = (distance, spread)
         case .busy(let busy):
             isBlenderBusy = busy
         case .notice(let text):
@@ -291,6 +293,7 @@ final class AppModel {
 
     private func beginCountdown() {
         guard canRecord else { return }
+        isRepositioning = false
         guard countdown > 0 else { return startRecording() }
         recording = .countdown(countdown)
         countdownTask = Task {
@@ -420,6 +423,28 @@ final class AppModel {
         aperture = value
         apertureTouched = .now
         tracker?.setAperture(Float(value))
+    }
+
+    // MARK: Repositioning
+
+    var isRepositioning = false
+    /// Distance to what's under the fingers, and the width of the view per metre of distance.
+    @ObservationIgnored private var reach = (distance: 3.0, spread: 0.72)
+
+    /// `point` runs from 0 to 1 across the picture.
+    func beginReposition(at point: CGPoint) {
+        link?.request(["t": "depth", "x": min(max(point.x, 0), 1), "y": min(max(point.y, 0), 1)])
+    }
+
+    /// `drag` is a share of the picture's width, `zoom` a factor and `twist` clockwise radians.
+    func reposition(drag: CGSize = .zero, zoom: Double = 1, twist: Double = 0) {
+        guard recording == .off, zoom > 0 else { return }
+        let across = reach.distance * reach.spread
+        // Approaching slows down near the object, so zooming can't fly through it.
+        let distance = max(0.05, reach.distance / zoom)
+        tracker?.reposition(Reposition(right: -drag.width * across, up: drag.height * across,
+                                       forward: reach.distance - distance, turn: twist, distance: distance))
+        reach.distance = distance
     }
 
     // MARK: Lens

@@ -82,6 +82,8 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
         }
     }
 
+    func reposition(_ move: Reposition) { shared.withLock { $0.rig.reposition(move) } }
+
     func setAperture(_ stop: Float) { shared.withLock { $0.aperture = stop } }
 
     func pullFocus(_ pull: FocusPull) { shared.withLock { $0.pull = pull } }

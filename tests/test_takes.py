@@ -92,6 +92,7 @@ def main():
                     send(P.POSE, P.POSE_FMT.pack(T0 + 500 + time.time() % 100, 0, 0, 0, *TILT, 0, 0, 0, 0)); time.sleep(1 / 60)
             threading.Thread(target=idle, daemon=True).start()
             send_json({"t": "focus", "x": 0.5, "y": 0.5}); out["focus"] = wait("focus")
+            send_json({"t": "depth", "x": 0.5, "y": 0.5}); out["depth"] = wait("depth")
             send_json({"t": "focus", "x": 0.01, "y": 0.01}); out["no_focus"] = wait("notice")["text"]
             send_json({"t": "spot-save"}); send_json({"t": "shading", "value": "MATERIAL"})
             send_json({"t": "take-star", "take": "aaaaaaaa-1", "on": True})
@@ -128,6 +129,8 @@ def main():
             assert out["no_focus"] == "Nothing there to focus on"
             # The cube's near corner is a bit over 9 m from the default camera.
             assert 8 < out["focus"]["to"] < 11, out["focus"]
+            assert abs(out["depth"]["distance"] - out["focus"]["to"]) < 0.01, out["depth"]
+            assert abs(out["depth"]["spread"] - 0.72) < 0.001, out["depth"]  # 36 mm sensor, 50 mm lens
             during, after = out["during"], out["after"]
             assert during[0]["playing"] == "aaaaaaaa-1" and during[1], during
             assert after[0]["playing"] is None and not after[1], after

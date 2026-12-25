@@ -10,7 +10,7 @@ Use an iPhone or iPad as a tracked virtual camera in Blender. Walk 1 ft and the 
 
 Download `blendercam-<version>.zip` from the [latest release](https://github.com/justwaters/blender-cam/releases/latest).
 In Blender, open Preferences > Get Extensions, choose Install from Disk in the top-right menu, and pick the zip.
-The 0.4 add-on works with the 0.3 and 0.4 app.
+Use the same version of the app and the add-on.
 
 To build it yourself, create a `dist` folder and run:
 
@@ -40,6 +40,9 @@ Choose your device and run.
   makes it follow a little later.
 - **Focus:** tap the picture to focus there. Focus pulls and aperture changes are part of the take. The
   blur shows in Blender's camera view and in renders, but not in the app's live view.
+- **Reposition** (the hand): move your place in the scene without walking. Drag to slide, pinch to go
+  closer or further, and twist two fingers to turn the scene around what you're touching. Not available
+  during a take.
 - **Spots:** return to the starting position, or save places in the scene to jump back to. Spots are
   stored in the .blend file.
 - **Camera name:** switches between the scene's cameras.

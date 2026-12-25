@@ -106,3 +106,21 @@ private func pose(_ x: Float, at time: TimeInterval = 0) -> Pose {
     recorder.take.markDelivered()
     #expect(StoredTake.pending(root: root).isEmpty)
 }
+
+@Test func repositionMovesTurnsAndKeepsTracking() {
+    var rig = MotionRig()
+    _ = rig.apply(pose(0))
+    rig.reposition(Reposition(right: 2, up: 1, forward: 3))
+    #expect(simd_distance(rig.apply(pose(0)).position, [2, 1, -3]) < 1e-5)
+
+    // Turning a quarter circle around a point 5 m ahead keeps that point in the middle of the picture.
+    rig = MotionRig()
+    _ = rig.apply(pose(0))
+    rig.reposition(Reposition(turn: .pi / 2, distance: 5))
+    let turned = rig.apply(pose(0))
+    #expect(simd_distance(turned.position, [5, 0, -5]) < 1e-5)
+    #expect(simd_distance(turned.position + turned.rotation.act([0, 0, -5]), [0, 0, -5]) < 1e-5)
+    // Walking 1 m to the right still goes 1 m to the right of the picture.
+    let walked = rig.apply(pose(1))
+    #expect(simd_distance(walked.position - turned.position, turned.rotation.act([1, 0, 0])) < 1e-5)
+}
