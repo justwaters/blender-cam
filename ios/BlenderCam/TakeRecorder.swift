@@ -181,8 +181,9 @@ private final class FootageWriter: @unchecked Sendable {
         writer.add(input)
         guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         writer.startSession(atSourceTime: .zero)
-        let info: [String: Any] = ["spread": frame.spread, "turn": frame.turn, "strength": settings.strength,
+        var info: [String: Any] = ["spread": frame.spread, "turn": frame.turn, "strength": settings.strength,
                                    "distance": settings.sentDistance]
+        if let color = settings.key { info["color"] = [color.red, color.green, color.blue] }
         try JSONSerialization.data(withJSONObject: info).write(to: take.footageInfoFile)
         (self.writer, self.input, self.adaptor) = (writer, input, adaptor)
     }

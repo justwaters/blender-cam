@@ -57,11 +57,12 @@ struct PictureOverlay: View {
             ZStack {
                 Color.clear.contentShape(.rect).onTapGesture { location in
                     guard model.hasPicture, picture.contains(location) else { return }
-                    model.focus(at: CGPoint(x: (location.x - picture.minX) / picture.width,
-                                            y: (location.y - picture.minY) / picture.height))
+                    let point = CGPoint(x: (location.x - picture.minX) / picture.width,
+                                        y: (location.y - picture.minY) / picture.height)
+                    if model.isPickingColor { model.pickColor(at: point) } else { model.focus(at: point) }
                 }
                 .accessibilityLabel("Live view")
-                .accessibilityHint("Tap to focus")
+                .accessibilityHint(model.isPickingColor ? "Tap the screen behind the person" : "Tap to focus")
                 if model.isRepositioning, model.hasPicture { RepositionSurface(model: model, picture: picture) }
                 if model.hasPicture { guides(picture, frame).allowsHitTesting(false) }
                 if let point = model.focusPoint {

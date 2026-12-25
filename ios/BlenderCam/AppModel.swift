@@ -179,6 +179,7 @@ final class AppModel {
         scene = SceneState()
         library = Library()
         hasPicture = false
+        isPickingColor = false
         picture.contents = nil
         person?.layer.isHidden = true
         person?.clear()
@@ -253,7 +254,8 @@ final class AppModel {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         picture.contents = image
-        if let view, greenScreen.isOn, library.playing == nil {
+        if var view, greenScreen.isOn, library.playing == nil {
+            if isPickingColor { view.width = 0 }  // Nothing may cover the screen then.
             viewSpread = view.spread
             person?.show(at: time, view: view, pictureAspect: aspect)
         } else {
@@ -313,6 +315,7 @@ final class AppModel {
     private func beginCountdown() {
         guard canRecord else { return }
         isRepositioning = false
+        isPickingColor = false
         guard countdown > 0 else { return startRecording() }
         recording = .countdown(countdown)
         countdownTask = Task {
@@ -449,12 +452,36 @@ final class AppModel {
     // MARK: Green screen
 
     private func updateGreenScreen(sending: Bool) {
-        poses.setFilming(greenScreen.isOn ? person : nil, strength: greenScreen.strength)
+        poses.setFilming(greenScreen.isOn ? person : nil, settings: greenScreen, untouched: isPickingColor)
         updateMovement()
         if sending { link?.request(["t": "person", "on": greenScreen.isOn, "distance": greenScreen.sentDistance]) }
         if !greenScreen.isOn {
+            isPickingColor = false
             person?.layer.isHidden = true
             person?.clear()
+        }
+    }
+
+    /// Shows the camera's whole picture, so the screen's color can be tapped in it.
+    var isPickingColor = false {
+        didSet {
+            guard isPickingColor != oldValue else { return }
+            if isPickingColor { isRepositioning = false }
+            updateGreenScreen(sending: false)
+        }
+    }
+
+    /// `point` runs from 0 to 1 across the picture.
+    func pickColor(at point: CGPoint) {
+        guard viewSpread > 0 else { return }
+        person?.readColor(at: point, viewSpread: viewSpread, pictureAspect: pictureAspect) { [weak self] color in
+            Task { @MainActor in
+                guard let self, self.isPickingColor else { return }
+                guard let color else { return self.show(notice: "Tap inside the camera's picture.") }
+                guard !color.isTooGray else { return self.show(notice: "That's too gray to remove. Tap a stronger color.") }
+                self.greenScreen.color = color
+                self.isPickingColor = false
+            }
         }
     }
 
@@ -466,7 +493,7 @@ final class AppModel {
 
     // MARK: Repositioning
 
-    var isRepositioning = false
+    var isRepositioning = false { didSet { if isRepositioning { isPickingColor = false } } }
     /// Distance to what's under the fingers, and the width of the view per metre of distance.
     @ObservationIgnored private var reach = (distance: 3.0, spread: 0.72, turn: 0.0)
 
@@ -551,7 +578,8 @@ private final class PoseRouter: Sendable {
         var onRoll: (@Sendable (Double) -> Void)?
         var count = 0
         var person: GreenScreen?
-        var strength = 0.5
+        var settings = GreenScreenSettings()
+        var untouched = false
         var filmedSpread: Double?
     }
     private let targets = OSAllocatedUnfairLock(initialState: Targets())
@@ -562,13 +590,13 @@ private final class PoseRouter: Sendable {
         }
     }
     var filmedSpread: Double? { targets.withLock { $0.filmedSpread } }
-    func setFilming(_ person: GreenScreen?, strength: Double) {
-        targets.withLock { ($0.person, $0.strength) = (person, strength) }
+    func setFilming(_ person: GreenScreen?, settings: GreenScreenSettings, untouched: Bool) {
+        targets.withLock { ($0.person, $0.settings, $0.untouched) = (person, settings, untouched) }
     }
     func send(_ frame: CameraFrame) {
         let now = targets.withLock { $0.filmedSpread = frame.uprightSpread; return $0 }
         guard let person = now.person else { return }
-        person.add(frame, strength: now.strength)
+        person.add(frame, strength: now.settings.strength, color: now.settings.key, untouched: now.untouched)
         now.recorder?.append(frame)
     }
     func setLink(_ link: Link?) { targets.withLock { $0.link = link } }

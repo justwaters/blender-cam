@@ -47,7 +47,7 @@ add-on, restart Blender and check it there.
   closer or further, and twist two fingers to turn the scene around what you're touching. Drag with
   three fingers to move along one axis, whichever of Blender's X, Y and Z is closest to your drag. Look
   straight down to choose between X and Y, or level for Z. Not available during a take.
-- **Green Screen** (the person): films someone in front of a green screen and shows them in your scene. See
+- **Green Screen** (the person): films someone in front of a green or other colored screen and shows them in your scene. See
   below.
 - **Spots:** return to the starting position, or save places in the scene to jump back to. Spots are
   stored in the .blend file.
@@ -59,10 +59,13 @@ add-on, restart Blender and check it there.
 
 **Green screen**
 
-Turn on Green Screen and point the device at the person. The app removes the green live, and each take saves
+Turn on Green Screen and point the device at the person. The app removes the screen live, and each take saves
 the footage along with the camera move.
 
-- **Remove:** how much green to take out. Raise it if parts of the screen show, and lower it if the person
+- **Green** or **Custom:** for a blue screen or any other strong color, choose Custom. Tap Pick, then tap the
+  screen in the camera's picture, or tap the color circle to choose the color yourself. Grays, black and
+  white can't be removed. Avoid colors close to skin or to the person's clothes.
+- **Remove:** how much of the screen to take out. Raise it if parts of it show, and lower it if the person
   gets see-through.
 - **In Front** puts the person over the whole scene. **Distance** sets how far away they are, so that objects
   nearer than that cover them. It stays the same during a take, even if you walk closer.
@@ -70,7 +73,7 @@ the footage along with the camera move.
   length, the person is cut off where the camera's picture ends.
 - Keep the movement scale at 1×, so the person and the scene move together. Smoothing is off while filming.
 - Tracking needs detail to follow. Keep the floor or some of the room in view, or put a few marks on the
-  green screen in another shade of green.
+  screen in another shade of its color.
 
 In Blender, the person is on a card attached to the camera. It shows in Material Preview, Rendered and
 renders, but not in Solid, and it's hidden while the device moves the camera. To adjust the key, change the

@@ -74,7 +74,8 @@ back to back. Audio is mono 16-bit PCM whose first sample was heard at `audioSta
 
 With a green screen, `stamps` and `footage` give the sizes of two more parts that follow the audio: when
 each movie frame was taken (`f64` each), and the movie. `footageInfo` has `spread`, `turn` (degrees
-anticlockwise to make it upright), `strength` of the key and `distance` as in `person`.
+anticlockwise to make it upright), `strength` of the key and `distance` as in `person`. `color` is the
+screen's red, green and blue from 0 to 1, as the camera saw it. It's left out for a green screen.
 
 The add-on answers `{"t":"take-saved","take":id,"name":text}` or `{"t":"take-failed","take":id,"reason":text}`.
 Sending a take again is safe: it is recognised by its id.

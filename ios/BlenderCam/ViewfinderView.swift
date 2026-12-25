@@ -44,6 +44,10 @@ struct ViewfinderView: View {
             case "takes": showsTakes = true
             case "settings", "lenses": showsSettings = true
             case "reposition": model.isRepositioning = true
+            case "pick":
+                panel = .greenScreen
+                try? await Task.sleep(for: .seconds(4))
+                model.isPickingColor = true
             default: break
             }
         }
@@ -69,6 +73,13 @@ struct ViewfinderView: View {
                     .background(.black.opacity(0.65), in: .capsule)
             }
             .foregroundStyle(.white)
+        } else if model.isPickingColor {
+            HStack(spacing: 14) {
+                Label("Tap the screen behind the person", systemImage: "eyedropper")
+                Button("Cancel") { model.isPickingColor = false }.fontWeight(.semibold).foregroundStyle(.yellow)
+            }
+            .font(.subheadline).padding(.horizontal, 22).frame(minHeight: 46)
+            .background(.black.opacity(0.65), in: .capsule)
         } else if model.isRepositioning {
             HStack(spacing: 14) {
                 if let axis = model.slideAxis {

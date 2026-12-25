@@ -154,7 +154,8 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
                 let tilt = simd_quatf(angle: -0.46, axis: [1, 0, 0])
                 self.report(.good)
                 #if targetEnvironment(simulator)
-                if UserDefaults.standard.data(forKey: "greenScreen") != nil, let frame = CameraFrame.example(time: now) {
+                if UserDefaults.standard.data(forKey: "greenScreen") != nil, 
+                   let frame = CameraFrame.example(time: now, screen: UserDefaults.standard.bool(forKey: "blueExample") ? [30, 60, 160] : [40, 170, 60]) {
                     self.onFrame(frame)
                 }
                 #endif

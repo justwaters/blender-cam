@@ -112,9 +112,27 @@ struct GreenScreenPanel: View {
                     .accessibilityIdentifier("green-screen-on")
             }
             Group {
+                HStack(spacing: 12) {
+                    Picker("Screen color", selection: $model.greenScreen.isCustom) {
+                        Text("Green").tag(false)
+                        Text("Custom").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    if settings.isCustom {
+                        ColorPicker("Screen color", selection: color, supportsOpacity: false).labelsHidden()
+                            .accessibilityIdentifier("key-color")
+                        Button("Pick", systemImage: "eyedropper") { model.isPickingColor = true }
+                            .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                            .accessibilityLabel("Pick from the camera")
+                            .accessibilityIdentifier("pick-color")
+                    }
+                }
+                if settings.key?.isTooGray == true {
+                    Text("This color is too gray to remove. Choose a stronger one.").font(.footnote).foregroundStyle(.yellow)
+                }
                 HStack {
                     Text("Remove").foregroundStyle(.white.opacity(0.7))
-                    Slider(value: $model.greenScreen.strength, in: 0...1) { Text("How much green to remove") }
+                    Slider(value: $model.greenScreen.strength, in: 0...1) { Text("How much of the screen to remove") }
                     Text("\(Int((settings.strength * 100).rounded()))%").foregroundStyle(.yellow)
                         .frame(width: 44, alignment: .trailing)
                 }
@@ -136,6 +154,17 @@ struct GreenScreenPanel: View {
             .disabled(!settings.isOn)
         }
         .disabled(model.recording != .off)
+    }
+
+    private var color: Binding<Color> {
+        Binding {
+            let color = model.greenScreen.color
+            return Color(red: color.red, green: color.green, blue: color.blue)
+        } set: {
+            let color = $0.resolve(in: EnvironmentValues())
+            func limit(_ value: Float) -> Double { Double(min(1, max(0, value))) }
+            model.greenScreen.color = KeyColor(red: limit(color.red), green: limit(color.green), blue: limit(color.blue))
+        }
     }
 
     private var distance: String {

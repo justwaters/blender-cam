@@ -206,6 +206,56 @@ private func viewPayload(spread: Float, width: UInt16 = 0, height: UInt16 = 0, c
     #expect(color(partly, 270, 280, width: 400) == [0, 0, 0, 0])
 }
 
+@Test func removesACustomColor() throws {
+    let screen = try #require(GreenScreen())
+    let view = try #require(PersonView(payload: viewPayload(spread: 1.2)))
+    for backdrop in [SIMD3<Double>(30, 60, 160), [20, 40, 110], [170, 40, 160], [40, 170, 60]] {
+        let frame = try #require(CameraFrame.example(time: .pi, screen: backdrop))
+        let picked = try #require(frame.color(at: CGPoint(x: 0.1, y: 0.5)))
+        #expect(abs(picked.red * 255 - backdrop.x) < 4 && abs(picked.green * 255 - backdrop.y) < 4 && abs(picked.blue * 255 - backdrop.z) < 4)
+        #expect(!picked.isTooGray)
+        screen.add(frame, strength: 0.5, color: picked, wait: true)
+        let pixels = try #require(screen.snapshot(view: view, pictureAspect: 4.0 / 3, width: 400, height: 300))
+        let body = color(pixels, 200, 280, width: 400)
+        #expect(body[3] == 255 && abs(body[2] - 200) < 8 && abs(body[1] - 120) < 8 && abs(body[0] - 90) < 8, "\(backdrop) \(body)")
+        #expect(color(pixels, 20, 280, width: 400) == [0, 0, 0, 0], "\(backdrop)")
+    }
+    // A darker part of the screen goes too.
+    let shade = try #require(CameraFrame.example(time: .pi, screen: [20, 40, 107]))
+    screen.clear()
+    screen.add(shade, strength: 0.5, color: KeyColor(red: 30 / 255, green: 60 / 255, blue: 160 / 255), wait: true)
+    let pixels = try #require(screen.snapshot(view: view, pictureAspect: 4.0 / 3, width: 400, height: 300))
+    #expect(color(pixels, 20, 280, width: 400)[3] == 0)
+    #expect(KeyColor(red: 0.5, green: 0.5, blue: 0.5).isTooGray && KeyColor(red: 1, green: 1, blue: 1).isTooGray)
+}
+
+@Test func choosingAColorShowsTheWholePicture() throws {
+    let screen = try #require(GreenScreen())
+    let frame = try #require(CameraFrame.example(time: .pi))
+    screen.add(frame, strength: 0.5, untouched: true, wait: true)
+    let view = try #require(PersonView(payload: viewPayload(spread: 1.2)))
+    let pixels = try #require(screen.snapshot(view: view, pictureAspect: 4.0 / 3, width: 400, height: 300))
+    let back = color(pixels, 20, 280, width: 400)
+    #expect(back[3] == 255 && abs(back[1] - 170) < 6 && abs(back[2] - 40) < 6)
+}
+
+@Test func findsWhatWasTappedInTheCameraPicture() throws {
+    // Upright, the head at the top of the sensor's picture shows on the right, as in the test below.
+    let upright = try #require(CameraFrame.example(time: .pi, turn: -90))
+    let head = try #require(upright.position(of: CGPoint(x: 0.7, y: 0.5), viewSpread: 0.9, pictureAspect: 0.75))
+    #expect(abs(head.x - 0.5) < 1e-9 && abs(head.y - 0.3) < 1e-9, "\(head)")
+    let corner = try #require(upright.position(of: CGPoint(x: 0.5, y: 0.1), viewSpread: 0.9, pictureAspect: 0.75))
+    #expect(abs(corner.x - 0.1) < 1e-9 && abs(corner.y - 0.5) < 1e-9, "\(corner)")
+    // A wide lens in Blender sees past the camera's picture.
+    #expect(upright.position(of: CGPoint(x: 0.02, y: 0.5), viewSpread: 2, pictureAspect: 0.75) == nil)
+}
+
+@Test func keepsSettingsFromOlderVersions() throws {
+    let old = Data(#"{"isOn":true,"strength":0.8,"isPlaced":true,"distance":5}"#.utf8)
+    let settings = try JSONDecoder().decode(GreenScreenSettings.self, from: old)
+    #expect(settings == GreenScreenSettings(isOn: true, strength: 0.8, isPlaced: true, distance: 5) && settings.key == nil)
+}
+
 @Test func rejectsMasksOfTheWrongSize() throws {
     let huge = Data(count: 50_000_000)
     #expect(try PersonView(payload: viewPayload(spread: 0.6, width: 4, height: 2, cover: huge)) == nil)
@@ -254,6 +304,17 @@ private func viewPayload(spread: Float, width: UInt16 = 0, height: UInt16 = 0, c
     #expect(abs(length.seconds * 60 - Double(stamps.count)) < 1.1)
     let info = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: recorder.take.footageInfoFile)) as? [String: Double])
     #expect(info["distance"] == 4 && info["spread"] == 1.2)
+}
+
+@Test func filmingSavesTheCustomColor() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let recorder = try TakeRecorder(root: root)
+    recorder.film(with: GreenScreenSettings(isOn: true, isCustom: true, color: KeyColor(red: 0.25, green: 0.5, blue: 0.75)))
+    recorder.append(try #require(CameraFrame.example(time: 100)))
+    recorder.finish()
+    let info = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: recorder.take.footageInfoFile)) as? [String: Any])
+    #expect(info["color"] as? [Double] == [0.25, 0.5, 0.75])
 }
 
 @Test func filmingKeepsUpWithTheCamera() async throws {

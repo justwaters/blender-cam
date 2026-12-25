@@ -4,11 +4,31 @@ import QuartzCore
 import UIKit
 import os
 
-/// Filming a person in front of a green screen.
+/// A screen's color as the camera sees it, from 0 to 1.
+struct KeyColor: Codable, Equatable, Sendable {
+    var red, green, blue: Double
+    static let blueScreen = KeyColor(red: 0.12, green: 0.24, blue: 0.63)
+
+    /// The color without its brightness. Keep in step with `direction` in person.py.
+    private var tint: SIMD3<Double> {
+        let color = SIMD3(red, green, blue)
+        return color - color.sum() / 3
+    }
+    private var saturation: Double { (tint * tint).sum().squareRoot() }
+    /// Grays can't be told apart from shadows, hair and clothes.
+    var isTooGray: Bool { saturation < 0.12 }
+    /// Which way the color differs from gray, and by how much.
+    var direction: SIMD4<Float> { SIMD4(SIMD3<Float>(tint / max(saturation, 1e-6)), Float(saturation)) }
+}
+
+/// Filming a person in front of a green screen, or one of another color.
 struct GreenScreenSettings: Codable, Equatable, Sendable {
     var isOn = false
     /// 0 only removes strong greens, 1 removes faint ones too.
     var strength = 0.5
+    var isCustom = false
+    /// The screen's color when `isCustom`.
+    var color = KeyColor.blueScreen
     /// Off puts the person in front of the whole scene. On lets objects nearer than `distance` cover them.
     var isPlaced = false
     var distance = 3.0
@@ -16,11 +36,27 @@ struct GreenScreenSettings: Codable, Equatable, Sendable {
 
     /// In metres, or 0 for in front of everything, which is how Blender is told.
     var sentDistance: Double { isPlaced ? distance : 0 }
+    /// Nil for the usual green.
+    var key: KeyColor? { isCustom ? color : nil }
 
     static func load() -> Self {
         UserDefaults.standard.data(forKey: "greenScreen").flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
     }
     func save() { UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "greenScreen") }
+}
+
+extension GreenScreenSettings {
+    /// Settings saved by older versions don't have every value.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        isOn = try saved.decodeIfPresent(Bool.self, forKey: .isOn) ?? isOn
+        strength = try saved.decodeIfPresent(Double.self, forKey: .strength) ?? strength
+        isCustom = try saved.decodeIfPresent(Bool.self, forKey: .isCustom) ?? isCustom
+        color = try saved.decodeIfPresent(KeyColor.self, forKey: .color) ?? color
+        isPlaced = try saved.decodeIfPresent(Bool.self, forKey: .isPlaced) ?? isPlaced
+        distance = try saved.decodeIfPresent(Double.self, forKey: .distance) ?? distance
+    }
 }
 
 /// A picture from the device's camera, as the sensor sees it: always landscape.
@@ -35,6 +71,41 @@ struct CameraFrame: @unchecked Sendable {
     var aspect: Double { Double(CVPixelBufferGetHeight(buffer)) / Double(max(1, CVPixelBufferGetWidth(buffer))) }
     /// Width of the upright view per metre of distance.
     var uprightSpread: Double { abs(turn) == 90 ? spread * aspect : spread }
+
+    /// Where the camera saw what's at `point` in Blender's picture. Both run from 0 to 1 from the top left.
+    /// Keep in step with the `person` shader.
+    func position(of point: CGPoint, viewSpread: Double, pictureAspect: Double) -> CGPoint? {
+        let x = (point.x - 0.5) * viewSpread, y = (0.5 - point.y) / pictureAspect * viewSpread
+        let angle = turn * .pi / 180
+        let at = CGPoint(x: (x * cos(angle) + y * sin(angle)) / spread + 0.5,
+                         y: -(y * cos(angle) - x * sin(angle)) / aspect / spread + 0.5)
+        return (0...1).contains(at.x) && (0...1).contains(at.y) ? at : nil
+    }
+
+    /// The average color of a small area.
+    func color(at point: CGPoint) -> KeyColor? {
+        guard CVPixelBufferGetPlaneCount(buffer) == 2 else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        func average(_ plane: Int, _ channel: Int, of channels: Int) -> Double? {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let width = CVPixelBufferGetWidthOfPlane(buffer, plane), height = CVPixelBufferGetHeightOfPlane(buffer, plane)
+            let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane), reach = max(1, width / 100)
+            let x = min(max(Int(point.x * Double(width)), 0), width - 1), y = min(max(Int(point.y * Double(height)), 0), height - 1)
+            var total = 0, count = 0
+            for v in max(0, y - reach)...min(height - 1, y + reach) {
+                for u in max(0, x - reach)...min(width - 1, x + reach) {
+                    total += Int(base[v * row + u * channels + channel])
+                    count += 1
+                }
+            }
+            return Double(total) / Double(count) / 255
+        }
+        guard let y = average(0, 0, of: 1), let cb = average(1, 0, of: 2), let cr = average(1, 1, of: 2) else { return nil }
+        let (b, r) = (cb - 0.5, cr - 0.5)
+        func limit(_ value: Double) -> Double { min(1, max(0, value)) }
+        return KeyColor(red: limit(y + 1.402 * r), green: limit(y - 0.3441 * b - 0.7141 * r), blue: limit(y + 1.772 * b))
+    }
 
     static func turn(for orientation: UIInterfaceOrientation) -> Double {
         switch orientation {
@@ -77,14 +148,22 @@ struct PersonView: Sendable {
     }
 }
 
-/// Removes the green from camera frames and draws the person over Blender's picture.
+/// Removes the screen from camera frames and draws the person over Blender's picture.
 ///
 /// Blender's picture is always a little late, so recent frames are kept and the one from the same moment
 /// is shown. Otherwise the person would slide around whenever the device moves.
 final class GreenScreen: @unchecked Sendable {
     private struct Slot { var texture: MTLTexture; var time = 0.0; var spread = 1.0; var aspect = 0.75; var turn = 0.0 }
 
-    private struct KeyValues { var fadeStart: Float; var gone: Float }
+    private struct KeyValues {
+        var direction = SIMD4<Float>()  // For a custom color
+        var fadeStart: Float = 0
+        var gone: Float = 1
+        var mode: Float  // 0 removes green, 1 a custom color, 2 nothing
+        var padding: Float = 0
+    }
+    /// A color to read from the next camera frame.
+    private struct Sample { var point: CGPoint; var viewSpread: Double; var pictureAspect: Double; var done: @Sendable (KeyColor?) -> Void }
     private struct DrawValues {
         var size: SIMD2<Float>
         var turn: SIMD2<Float>  // cosine and sine
@@ -108,6 +187,7 @@ final class GreenScreen: @unchecked Sendable {
     private var slots: [Slot] = []
     private var next = 0
     private var cover: MTLTexture?
+    private var sample: Sample?
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue(),
@@ -129,20 +209,32 @@ final class GreenScreen: @unchecked Sendable {
         layer.presentsWithTransaction = true  // Changes together with Blender's picture.
     }
 
+    /// For green, how much it exceeds red and blue. For a custom color, the share of that color's own strength.
     /// Keep in step with `limits` in person.py.
-    static func limits(_ strength: Double) -> (fadeStart: Double, gone: Double) {
-        let gone = 0.38 - 0.32 * min(1, max(0, strength))
+    static func limits(_ strength: Double, custom: Bool = false) -> (fadeStart: Double, gone: Double) {
+        let strength = min(1, max(0, strength))
+        let gone = custom ? 0.9 - 0.7 * strength : 0.38 - 0.32 * strength
         return (gone * 0.3, gone)
     }
 
     func clear() {
-        lock.withLock { slots = []; next = 0; cover = nil }
+        lock.withLock { slots = []; next = 0; cover = nil; sample = nil }
     }
 
     // MARK: Keying
 
+    /// Reads the color at `point` in Blender's picture, or nil if the camera doesn't see that far.
+    func readColor(at point: CGPoint, viewSpread: Double, pictureAspect: Double, done: @escaping @Sendable (KeyColor?) -> Void) {
+        lock.withLock { sample = Sample(point: point, viewSpread: viewSpread, pictureAspect: pictureAspect, done: done) }
+    }
+
+    /// `color` is nil for green. `untouched` keeps the whole picture, for choosing a color in it.
     @discardableResult
-    func add(_ frame: CameraFrame, strength: Double, wait: Bool = false) -> MTLTexture? {
+    func add(_ frame: CameraFrame, strength: Double, color custom: KeyColor? = nil, untouched: Bool = false, wait: Bool = false) -> MTLTexture? {
+        if let sample = lock.withLock({ defer { sample = nil }; return sample }) {
+            sample.done(frame.position(of: sample.point, viewSpread: sample.viewSpread, pictureAspect: sample.pictureAspect)
+                .flatMap(frame.color))
+        }
         guard let cache, CVPixelBufferGetPlaneCount(frame.buffer) == 2 else { return nil }
         func plane(_ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
             var texture: CVMetalTexture?
@@ -157,8 +249,9 @@ final class GreenScreen: @unchecked Sendable {
               let index = reserve(aspect: frame.aspect) else { return nil }
         let target = lock.withLock { slots.indices.contains(index) ? slots[index].texture : nil }
         guard let target else { encoder.endEncoding(); return nil }
-        let (start, gone) = Self.limits(strength)
-        var values = KeyValues(fadeStart: Float(start), gone: Float(gone))
+        let (start, gone) = Self.limits(strength, custom: custom != nil)
+        var values = KeyValues(direction: custom?.direction ?? SIMD4(), fadeStart: Float(start), gone: Float(gone),
+                               mode: untouched || custom?.isTooGray == true ? 2 : custom == nil ? 0 : 1)
         encoder.setComputePipelineState(key)
         encoder.setTexture(brightTexture, index: 0)
         encoder.setTexture(colorTexture, index: 1)
@@ -283,7 +376,7 @@ final class GreenScreen: @unchecked Sendable {
     using namespace metal;
     constexpr sampler smooth(filter::linear, address::clamp_to_edge);
 
-    struct KeyValues { float fadeStart, gone; };
+    struct KeyValues { float4 direction; float fadeStart, gone, mode, padding; };
 
     kernel void keyOut(texture2d<float> bright [[texture(0)]], texture2d<float> color [[texture(1)]],
                        texture2d<float, access::write> result [[texture(2)]],
@@ -293,9 +386,20 @@ final class GreenScreen: @unchecked Sendable {
         float y = bright.sample(smooth, uv, level(0)).r;
         float2 c = color.sample(smooth, uv, level(0)).rg - 0.5;
         float3 rgb = saturate(float3(y + 1.402 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.772 * c.x));
-        float other = max(rgb.r, rgb.b);
-        float alpha = 1 - saturate((rgb.g - other - values.fadeStart) / (values.gone - values.fadeStart));
-        rgb.g = min(rgb.g, other);  // Takes away the green light the screen throws on people.
+        float amount = 0;
+        if (values.mode < 0.5) {
+            float other = max(rgb.r, rgb.b);
+            amount = rgb.g - other;
+            rgb.g = min(rgb.g, other);  // Takes away the green light the screen throws on people.
+        } else if (values.mode < 1.5) {
+            // How far the pixel goes from gray towards the color, less how far it strays to either side.
+            float3 tint = rgb - (rgb.r + rgb.g + rgb.b) / 3;
+            float along = dot(tint, values.direction.xyz);
+            float extra = max(0.0, along - length(tint - along * values.direction.xyz));
+            amount = extra / values.direction.w;
+            rgb = saturate(rgb - extra * values.direction.xyz);
+        }
+        float alpha = 1 - saturate((amount - values.fadeStart) / (values.gone - values.fadeStart));
         result.write(float4(rgb * alpha, alpha), at);
     }
 
@@ -329,8 +433,12 @@ final class GreenScreen: @unchecked Sendable {
 
 #if DEBUG || targetEnvironment(simulator)
 extension CameraFrame {
-    /// Someone in front of a green screen, for the simulator and tests.
-    static func example(time: TimeInterval, turn: Double = 0, width: Int = 640, height: Int = 480) -> CameraFrame? {
+    /// Someone in front of a green screen, or another color from 0 to 255, for the simulator and tests.
+    static func example(time: TimeInterval, turn: Double = 0, width: Int = 640, height: Int = 480,
+                        screen: SIMD3<Double> = [40, 170, 60]) -> CameraFrame? {
+        let bright = (screen * [0.299, 0.587, 0.114]).sum()
+        let (luma, cb, cr) = (UInt8(bright.rounded()), UInt8((128 + (screen.z - bright) / 1.772).rounded()),
+                              UInt8((128 + (screen.x - bright) / 1.402).rounded()))
         var buffer: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                             [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
@@ -349,10 +457,10 @@ extension CameraFrame {
             for y in 0..<rows {
                 for x in 0..<columns {
                     let person = isPerson((Double(x) + 0.5) / Double(columns), (Double(y) + 0.5) / Double(rows))
-                    // Green is rgb(40, 170, 60) and the person is rgb(200, 120, 90).
-                    if plane == 0 { base[y * row + x] = person ? 140 : 119 } else {
-                        base[y * row + x * 2] = person ? 100 : 95
-                        base[y * row + x * 2 + 1] = person ? 171 : 72
+                    // The person is rgb(200, 120, 90).
+                    if plane == 0 { base[y * row + x] = person ? 140 : luma } else {
+                        base[y * row + x * 2] = person ? 100 : cb
+                        base[y * row + x * 2 + 1] = person ? 171 : cr
                     }
                 }
             }

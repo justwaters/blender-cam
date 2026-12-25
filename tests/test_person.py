@@ -9,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from client import Device
 
 CLIP = Path(__file__).parent / "data/footage.mp4"  # 160x120, frame n shows a square of grey 8n on green
+BLUE_CLIP = CLIP.with_name("footage_blue.mp4")  # The same on rgb(30, 60, 160)
+BLUE = [30 / 255, 60 / 255, 160 / 255]
 SPREAD, DISTANCE, T0 = 0.6, 4.0, 500.0
 out = {"views": {}}
 
@@ -50,11 +52,14 @@ def main():
             stamps = T0 + 1 + np.arange(30) / 30
             stamps[20:] += 0.5  # The device missed half a second.
             motion = b"".join(P.POSE_FMT.pack(T0 + 1 + i / 60, 0, 0, 0, 1, 0, 0, 0, 50, 0, 0, 0) for i in range(100))
-            clip = CLIP.read_bytes()
-            for take, distance, turn in (("aaaaaaaa-1", DISTANCE, 0), ("cccccccc-3", 2, -90), ("bbbbbbbb-2", 0, 0)):
+            for take, distance, turn, color in (("aaaaaaaa-1", DISTANCE, 0, None), ("cccccccc-3", 2, -90, None),
+                                                ("dddddddd-4", DISTANCE, 0, BLUE), ("eeeeeeee-5", DISTANCE, 0, [0.5, 0.5, 0.5]),
+                                                ("bbbbbbbb-2", 0, 0, None)):
+                clip = (CLIP if color is None else BLUE_CLIP).read_bytes()
                 device.json({"t": "take", "take": take, "motion": len(motion), "stride": 49, "audio": 0,
                     "stamps": stamps.nbytes, "footage": len(clip),
-                    "footageInfo": {"spread": SPREAD, "turn": turn, "distance": distance, "strength": 0.5},
+                    "footageInfo": {"spread": SPREAD, "turn": turn, "distance": distance, "strength": 0.5,
+                                    **({"color": color} if color else {})},
                     "header": {"time": T0 + 1, "frame": 1, "fps": 30, "units": 1, "camera": "Camera", "lens": 50,
                                "offset": [v for row in offset for v in row]}})
                 blob = motion + stamps.tobytes() + clip
@@ -137,6 +142,13 @@ def main():
                 assert abs(shot[120, 160, :3] - expected * 8).max() < 9, (frame, expected * 8, shot[120, 160])
                 # Green became the scene behind it: compare inside the card but outside the square.
                 assert abs(shot[120, 60] - empty[120, 60])[:3].max() < 4, (shot[120, 60], empty[120, 60])
+            # A custom color goes the same way, and a gray one removes nothing.
+            takes.activate(scene, takes.find("dddddddd-4")); blue = picture(16)
+            assert abs(blue[120, 160, :3] - 120).max() < 9, blue[120, 160]
+            assert abs(blue[120, 60] - empty[120, 60])[:3].max() < 4, (blue[120, 60], empty[120, 60])
+            takes.activate(scene, takes.find("eeeeeeee-5")); gray = picture(16)
+            assert abs(gray[120, 160, :3] - 120).max() < 9 and abs(gray[120, 60, :3] - (30, 60, 160)).max() < 20, gray[120, 60]
+            takes.activate(scene, first)
             # In front of the cube at 4 m, but someone 12 m away is behind it.
             card.location.z, card.scale = -12, (12, 12, 12)
             behind = picture(16)[120, 160]

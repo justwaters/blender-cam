@@ -38,11 +38,26 @@ def delete(scene, take):
             bpy.data.materials.remove(material)
 
 
-def limits(strength):
-    """How much greener than red and blue a pixel must be to start fading, and to be gone.
+def limits(strength, custom=False):
+    """How much of the screen's color a pixel must have to start fading, and to be gone. For green, that's how
+    much it exceeds red and blue. For a custom color, it's a share of that color's own strength.
     Keep in step with GreenScreen.swift."""
-    gone = 0.38 - 0.32 * min(1, max(0, strength))
+    strength = min(1, max(0, strength))
+    gone = 0.9 - 0.7 * strength if custom else 0.38 - 0.32 * strength
     return gone * 0.3, gone
+
+
+def direction(color):
+    """Which way a color differs from gray, and by how much. Keep in step with KeyColor in GreenScreen.swift."""
+    color = np.array(color, dtype=float)
+    if color.shape != (3,) or not np.isfinite(color).all():
+        raise ValueError("The screen color isn't valid")
+    tint = np.clip(color, 0, 1)
+    tint -= tint.mean()
+    saturation = float(np.linalg.norm(tint))
+    if saturation < 0.12:  # Too gray to tell from the person, so the app removes nothing either.
+        return (0.0, 0.0, 0.0), 1.0
+    return tuple(float(v) for v in tint / saturation), saturation
 
 
 def store(source, name, take):
@@ -59,6 +74,8 @@ def store(source, name, take):
 def add(scene, camera, upload, name, frames, wanted, new_curves):
     """wanted: the device's time at each of `frames`."""
     info = upload.footage
+    color = info.get("color")  # Missing for green
+    key = direction(color) if color is not None else None
     stamps = np.fromfile(upload.stamps_path, dtype="<f8")
     if not stamps.size or not os.path.getsize(upload.footage_path):
         return None
@@ -81,7 +98,7 @@ def add(scene, camera, upload, name, frames, wanted, new_curves):
     mesh.from_pydata([(-half[0], -half[1], 0), (half[0], -half[1], 0), (half[0], half[1], 0), (-half[0], half[1], 0)],
                      [], [(0, 1, 2, 3)])
     mesh.uv_layers.new().data.foreach_set("uv", (0, 0, 1, 0, 1, 1, 0, 1))
-    material = make_material(name, image, limits(float(info.get("strength", 0.5))))
+    material = make_material(name, image, limits(float(info.get("strength", 0.5)), key is not None), key)
     mesh.materials.append(material)
 
     # Movie frames are in order but not evenly spaced, so say which one belongs to each scene frame.
@@ -112,7 +129,8 @@ def add(scene, camera, upload, name, frames, wanted, new_curves):
     return card
 
 
-def make_material(name, image, fade):
+def make_material(name, image, fade, custom=None):
+    """custom: what `direction` says about the screen's color, or None for green."""
     material = bpy.data.materials.new(name + " Person")
     material.use_nodes = True
     material.surface_render_method = "BLENDED"
@@ -137,26 +155,50 @@ def make_material(name, image, fade):
                 links.new(value, socket)
         return n.outputs[0]
 
+    def vector_node(operation, x, y, a, b=None, scale=None, label=None):
+        n = node("VectorMath", x, y, label, operation=operation)
+        for socket, value in zip([n.inputs[i] for i in (0, 1, 3)], (a, b, scale)):  # 3 is Scale
+            if isinstance(value, tuple):
+                socket.default_value = value
+            elif value is not None:
+                links.new(value, socket)
+        return n.outputs["Value" if operation in {"DOT_PRODUCT", "LENGTH"} else "Vector"]
+
     footage = node("TexImage", -1100, 0, "Footage", image=image, extension="CLIP")
     user = footage.image_user
     # One cyclic frame always means the movie's first, which leaves the offset to choose the frame.
     user.frame_start, user.frame_duration, user.use_cyclic, user.use_auto_refresh = 1, 1, True, True
-    split = node("SeparateColor", -800, 0)
-    links.new(footage.outputs["Color"], split.inputs[0])
-    red, green, blue = split.outputs[:3]
-    other = math_node("MAXIMUM", -600, -100, red, blue)
-    amount = math_node("SUBTRACT", -400, -100, green, other, "Green Amount")
+    if custom:
+        towards, saturation = custom
+        rgb = footage.outputs["Color"]
+        # How far each pixel goes from gray towards the color, less how far it strays to either side.
+        gray = vector_node("DOT_PRODUCT", -1000, -350, rgb, (1 / 3, 1 / 3, 1 / 3))
+        tint = vector_node("SUBTRACT", -850, -350, rgb, gray)
+        along = vector_node("DOT_PRODUCT", -700, -250, tint, towards, label="Screen Color")
+        aside = vector_node("LENGTH", -700, -450, vector_node(
+            "SUBTRACT", -850, -550, tint, vector_node("SCALE", -1000, -550, towards, scale=along)))
+        extra = math_node("MAXIMUM", -400, -250, math_node("SUBTRACT", -550, -250, along, aside), 0)
+        amount = math_node("DIVIDE", -400, -100, extra, saturation, "Screen Amount")
+        spill = vector_node("SCALE", -550, 200, towards, scale=extra)
+        cleaned = vector_node("MAXIMUM", -300, 350, vector_node("SUBTRACT", -400, 200, rgb, spill, label="Remove Tint"), (0.0, 0.0, 0.0))
+    else:
+        split = node("SeparateColor", -800, 0)
+        links.new(footage.outputs["Color"], split.inputs[0])
+        red, green, blue = split.outputs[:3]
+        other = math_node("MAXIMUM", -600, -100, red, blue)
+        amount = math_node("SUBTRACT", -400, -100, green, other, "Green Amount")
+        clean = node("CombineColor", -400, 200)
+        links.new(red, clean.inputs[0])
+        links.new(math_node("MINIMUM", -600, 150, green, other, "Remove Green Tint"), clean.inputs[1])
+        links.new(blue, clean.inputs[2])
+        cleaned = clean.outputs[0]
     alpha = node("MapRange", -200, -100, "Green Screen Key")
     for key, value in zip(("From Min", "From Max", "To Min", "To Max"), (*fade, 1, 0)):
         alpha.inputs[key].default_value = value
     links.new(amount, alpha.inputs["Value"])
-    clean = node("CombineColor", -400, 200)
-    links.new(red, clean.inputs[0])
-    links.new(math_node("MINIMUM", -600, 150, green, other, "Remove Green Tint"), clean.inputs[1])
-    links.new(blue, clean.inputs[2])
     linear = node("Gamma", -200, 200)
     linear.inputs["Gamma"].default_value = 2.2
-    links.new(clean.outputs[0], linear.inputs["Color"])
+    links.new(cleaned, linear.inputs["Color"])
     light, clear = node("Emission", 0, 200), node("BsdfTransparent", 0, 50)
     links.new(linear.outputs[0], light.inputs["Color"])
     mix = node("MixShader", 200, 100)
