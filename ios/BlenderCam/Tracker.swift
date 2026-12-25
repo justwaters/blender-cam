@@ -153,9 +153,11 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
                 let turn = simd_quatf(angle: sin(t * 0.5) * 0.15, axis: [0, 1, 0])
                 let tilt = simd_quatf(angle: -0.46, axis: [1, 0, 0])
                 self.report(.good)
+                #if targetEnvironment(simulator)
                 if UserDefaults.standard.data(forKey: "greenScreen") != nil, let frame = CameraFrame.example(time: now) {
                     self.onFrame(frame)
                 }
+                #endif
                 let pose = Pose(time: now, position: [sin(t * 0.5) * 0.5, 0, 0], rotation: turn * tilt)
                 self.onPose(self.shared.withLock { $0.finish(pose) })
                 try? await Task.sleep(for: .milliseconds(16))
