@@ -36,10 +36,11 @@ enum LinkEvent: Sendable {
     case library(Library)
     case focus(FocusPull)
     /// What's under the fingers: how far away it is, and how wide the view is per metre of distance.
-    case depth(Double, spread: Double)
+    /// `turn` is how far the device's room is turned to fit the scene.
+    case depth(Double, spread: Double, turn: Double)
     case notice(String)
     case busy(Bool)
-    case frame(CGImage, delay: TimeInterval?)
+    case frame(CGImage, time: TimeInterval, view: PersonView?)
     case recording(take: String, header: Data)
     case recordFailed(take: String, String)
     case takeSaved(take: String, name: String)
@@ -69,6 +70,7 @@ final class Link: @unchecked Sendable {
     private var uploads: [StoredTake] = []
     private var chunks: [Data] = []
     private var chunksInFlight = 0
+    private var view: PersonView?
 
     init(pairing: Pairing, device: String, onEvent: @escaping @Sendable (LinkEvent) -> Void) {
         self.pairing = pairing
@@ -138,12 +140,21 @@ final class Link: @unchecked Sendable {
         let info = (try? Data(contentsOf: take.audioInfoFile))
             .flatMap { try? JSONDecoder().decode(StoredTake.Audio.self, from: $0) }
         let audio = info == nil ? Data() : (try? Data(contentsOf: take.audioFile, options: .mappedIfSafe)) ?? Data()
+        var stamps = Data(), footage = Data(), footageInfo: Any = [String: Any]()
+        if let info = try? Data(contentsOf: take.footageInfoFile),
+           let decoded = try? JSONSerialization.jsonObject(with: info),
+           let video = try? Data(contentsOf: take.footageFile, options: .alwaysMapped), !video.isEmpty {
+            footageInfo = decoded
+            footage = video
+            stamps = (try? Data(contentsOf: take.stampsFile)) ?? Data()
+        }
         write(.json, Wire.encode(["t": "take", "take": take.id, "header": header,
+                                  "stamps": stamps.count, "footage": footage.count, "footageInfo": footageInfo,
                                   "motion": motion.count, "stride": isOld ? 41 : Pose.size, "audio": audio.count,
                                   "audioStart": info?.start ?? 0, "rate": info?.rate ?? 0]))
         // Slices share the mapped files, so this doesn't load the whole take.
         let size = 60_000
-        chunks = [motion, audio].flatMap { data in
+        chunks = [motion, audio, stamps, footage].flatMap { data in
             stride(from: 0, to: data.count, by: size).map { data[$0..<min($0 + size, data.count)] }
         }
     }
@@ -240,7 +251,10 @@ final class Link: @unchecked Sendable {
             if let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any] { handle(message, body) }
         case .video where ready:
             showFrame(body)
+            view = nil
             write(.ack)
+        case .view where ready:
+            view = PersonView(payload: body)
         case .chunk where ready:
             chunksInFlight -= 1
             sendChunks()
@@ -278,7 +292,7 @@ final class Link: @unchecked Sendable {
             }
         case "depth" where ready:
             if let distance = message["distance"] as? Double, let spread = message["spread"] as? Double, distance > 0, spread > 0 {
-                onEvent(.depth(distance, spread: spread))
+                onEvent(.depth(distance, spread: spread, turn: message["turn"] as? Double ?? 0))
             }
         case "notice" where ready:
             onEvent(.notice(message["text"] as? String ?? ""))
@@ -305,8 +319,7 @@ final class Link: @unchecked Sendable {
     private func showFrame(_ body: Data) {
         guard let frame = VideoFrame(payload: body),
               let image = UIImage(data: frame.jpeg)?.preparingForDisplay()?.cgImage else { return }
-        let delay = frame.poseTime > 0 ? CACurrentMediaTime() - frame.poseTime : nil
-        onEvent(.frame(image, delay: delay))
+        onEvent(.frame(image, time: frame.poseTime, view: view?.frame == frame.id ? view : nil))
     }
 
     private func startKeepAlive() {

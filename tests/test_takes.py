@@ -130,6 +130,8 @@ def main():
             # The cube's near corner is a bit over 9 m from the default camera.
             assert 8 < out["focus"]["to"] < 11, out["focus"]
             assert abs(out["depth"]["distance"] - out["focus"]["to"]) < 0.01, out["depth"]
+            # Turning the device's room by this much must give the scene's directions.
+            assert abs(out["depth"]["turn"] - session.aligner.offset.to_euler().z) < 1e-4, out["depth"]
             assert abs(out["depth"]["spread"] - 0.72) < 0.001, out["depth"]  # 36 mm sensor, 50 mm lens
             during, after = out["during"], out["after"]
             assert during[0]["playing"] == "aaaaaaaa-1" and during[1], during

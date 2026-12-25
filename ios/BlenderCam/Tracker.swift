@@ -35,13 +35,16 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
 
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
     private let onPose: @Sendable (Pose) -> Void
+    private let onFrame: @Sendable (CameraFrame) -> Void
     private let onStatus: @Sendable (TrackingStatus) -> Void
     @MainActor private let session = ARSession()
     @MainActor private var simulation: Task<Void, Never>?
 
     @MainActor
-    init(onPose: @escaping @Sendable (Pose) -> Void, onStatus: @escaping @Sendable (TrackingStatus) -> Void) {
+    init(onPose: @escaping @Sendable (Pose) -> Void, onFrame: @escaping @Sendable (CameraFrame) -> Void,
+         onStatus: @escaping @Sendable (TrackingStatus) -> Void) {
         self.onPose = onPose
+        self.onFrame = onFrame
         self.onStatus = onStatus
         super.init()
         session.delegate = self
@@ -84,6 +87,12 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
 
     func reposition(_ move: Reposition) { shared.withLock { $0.rig.reposition(move) } }
 
+    func axis(along drag: SIMD2<Double>, axes: [SIMD3<Double>]) -> Int {
+        shared.withLock { $0.rig.axis(along: drag, axes: axes) }
+    }
+
+    func slide(_ drag: SIMD2<Double>, along axis: SIMD3<Double>) { shared.withLock { $0.rig.slide(drag, along: axis) } }
+
     func setAperture(_ stop: Float) { shared.withLock { $0.aperture = stop } }
 
     func pullFocus(_ pull: FocusPull) { shared.withLock { $0.pull = pull } }
@@ -110,6 +119,11 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
         default: return report(.starting)  // Poses aren't meaningful yet.
         }
         let orientation = shared.withLock { $0.orientation }
+        let lens = Double(frame.camera.intrinsics[0][0])
+        if lens > 0 {
+            onFrame(CameraFrame(buffer: frame.capturedImage, time: frame.timestamp,
+                                spread: Double(frame.camera.imageResolution.width) / lens, turn: CameraFrame.turn(for: orientation)))
+        }
         let transform = frame.camera.viewMatrix(for: orientation).inverse
         let pose = Pose(time: frame.timestamp, transform: transform)
         onPose(shared.withLock { $0.finish(pose) })
@@ -139,6 +153,9 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
                 let turn = simd_quatf(angle: sin(t * 0.5) * 0.15, axis: [0, 1, 0])
                 let tilt = simd_quatf(angle: -0.46, axis: [1, 0, 0])
                 self.report(.good)
+                if UserDefaults.standard.data(forKey: "greenScreen") != nil, let frame = CameraFrame.example(time: now) {
+                    self.onFrame(frame)
+                }
                 let pose = Pose(time: now, position: [sin(t * 0.5) * 0.5, 0, 0], rotation: turn * tilt)
                 self.onPose(self.shared.withLock { $0.finish(pose) })
                 try? await Task.sleep(for: .milliseconds(16))

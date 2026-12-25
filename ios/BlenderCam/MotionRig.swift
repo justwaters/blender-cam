@@ -44,6 +44,27 @@ struct MotionRig: Sendable {
         rotations = ((turned * rotations.0).normalized, (turned * rotations.1).normalized)
     }
 
+    /// Which of the scene's axes a finger movement across the picture follows most closely.
+    /// `drag` is right and up. An axis that points into the picture looks short, so it isn't chosen.
+    func axis(along drag: SIMD2<Double>, axes: [SIMD3<Double>]) -> Int {
+        axes.indices.max { abs(simd_dot(drag, onScreen(axes[$0]))) < abs(simd_dot(drag, onScreen(axes[$1]))) } ?? 0
+    }
+
+    /// Slides the scene along one axis, so that it follows the fingers. `drag` is in metres, right and up.
+    mutating func slide(_ drag: SIMD2<Double>, along axis: SIMD3<Double>) {
+        guard lastRaw != nil else { return }
+        let direction = onScreen(axis)
+        // Limited, or an axis seen almost end-on would send the scene flying.
+        let shift = axis * (simd_dot(drag, direction) / max(0.1, simd_length_squared(direction)))
+        travelled -= shift
+        positions = (positions.0 - shift, positions.1 - shift)
+    }
+
+    private func onScreen(_ axis: SIMD3<Double>) -> SIMD2<Double> {
+        let seen = simd_quatd(rotations.1).inverse.act(axis)
+        return [seen.x, seen.y]
+    }
+
     /// Adds up scaled steps, so changing the scale or lock never makes the camera jump.
     mutating func apply(_ pose: Pose) -> Pose {
         let raw = SIMD3<Double>(pose.position)
@@ -76,6 +97,17 @@ struct MotionRig: Sendable {
             result.rotation = facing
         }
         return result
+    }
+}
+
+/// Blender's axes.
+enum SceneAxis: Int, Sendable {
+    case x, y, z
+
+    /// X, Y and Z as directions in the device's room, which is Y-up. `turn` is how far the room is turned
+    /// anticlockwise to fit the scene.
+    static func directions(turn: Double) -> [SIMD3<Double>] {
+        [[cos(turn), 0, sin(turn)], [sin(turn), 0, -cos(turn)], [0, 1, 0]]
     }
 }
 

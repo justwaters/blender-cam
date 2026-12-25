@@ -4,10 +4,10 @@ import simd
 
 /// Wire format shared with the Blender add-on. See docs/protocol.md.
 enum Wire {
-    static let version = 3
+    static let version = 4
     static let maxInbound = 8 << 20
 
-    enum Kind: UInt8 { case json = 1, pose, video, ack, chunk }
+    enum Kind: UInt8 { case json = 1, pose, video, ack, chunk, view }
 
     static func pack(_ kind: Kind, _ payload: Data = Data()) -> Data {
         var data = Data(capacity: payload.count + 5)
@@ -110,11 +110,13 @@ struct Pose: Sendable, Equatable {
 }
 
 struct VideoFrame {
+    var id: UInt32
     var poseTime: TimeInterval
     var jpeg: Data
 
     init?(payload: Data) {
         guard payload.count > 12 else { return nil }
+        id = payload.prefix(4).reversed().reduce(0) { $0 << 8 | UInt32($1) }
         let bits = payload.dropFirst(4).prefix(8).reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         poseTime = TimeInterval(bitPattern: bits)
         jpeg = Data(payload.dropFirst(12))

@@ -47,6 +47,12 @@ final class AppModel {
         }
     }
     var lensKit = LensKit.load() { didSet { lensKit.save() } }
+    var greenScreen = GreenScreenSettings.load() {
+        didSet {
+            greenScreen.save()
+            updateGreenScreen(sending: greenScreen.isOn != oldValue.isOn || greenScreen.sentDistance != oldValue.sentDistance)
+        }
+    }
     /// How far the camera travels for each metre the device does.
     var movementScale = UserDefaults.standard.object(forKey: "movementScale") as? Double ?? 1 {
         didSet { UserDefaults.standard.set(movementScale, forKey: "movementScale"); updateMovement() }
@@ -73,6 +79,8 @@ final class AppModel {
 
     /// The live picture bypasses SwiftUI, which would re-evaluate views for every frame.
     @ObservationIgnored let picture = CALayer()
+    @ObservationIgnored let person = GreenScreen()
+    @ObservationIgnored private var viewSpread = 0.0
     @ObservationIgnored private var link: Link?
     @ObservationIgnored private let poses = PoseRouter()
     @ObservationIgnored private var recorder: TakeRecorder?
@@ -172,6 +180,8 @@ final class AppModel {
         library = Library()
         hasPicture = false
         picture.contents = nil
+        person?.layer.isHidden = true
+        person?.clear()
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -182,6 +192,7 @@ final class AppModel {
             lastProblem = nil
             link?.setQuality(quality)
             poses.setLink(link)
+            updateGreenScreen(sending: true)
             startTracking()
             sendTakes()
             UIApplication.shared.isIdleTimerDisabled = true
@@ -194,14 +205,14 @@ final class AppModel {
             library = new
         case .focus(let pull):
             tracker?.pullFocus(pull)
-        case .depth(let distance, let spread):
-            reach = (distance, spread)
+        case .depth(let distance, let spread, let turn):
+            reach = (distance, spread, turn)
         case .busy(let busy):
             isBlenderBusy = busy
         case .notice(let text):
             show(notice: text)
-        case .frame(let image, let delay):
-            show(image, delay: delay)
+        case .frame(let image, let time, let view):
+            show(image, time: time, view: view)
         case .recording(let take, let header):
             guard recording == .starting, let recorder, recorder.take.id == take else { return }
             do {
@@ -236,12 +247,19 @@ final class AppModel {
         }
     }
 
-    private func show(_ image: CGImage, delay: TimeInterval?) {
+    private func show(_ image: CGImage, time: TimeInterval, view: PersonView?) {
+        let delay = time > 0 ? CACurrentMediaTime() - time : nil
+        let aspect = Double(image.width) / Double(max(1, image.height))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         picture.contents = image
+        if let view, greenScreen.isOn, library.playing == nil {
+            viewSpread = view.spread
+            person?.show(at: time, view: view, pictureAspect: aspect)
+        } else {
+            person?.layer.isHidden = true
+        }
         CATransaction.commit()
-        let aspect = Double(image.width) / Double(max(1, image.height))
         if abs(aspect - pictureAspect) > 0.01 { pictureAspect = aspect }
         if !hasPicture {
             hasPicture = true
@@ -334,6 +352,7 @@ final class AppModel {
                 }
                 // The connection may have ended while the microphone was starting.
                 guard recording == .starting, self.recorder === recorder, let link else { return recorder.finish() }
+                if greenScreen.isOn { recorder.film(with: greenScreen) }
                 poses.setRecorder(recorder)
                 link.startRecording(take: recorder.take.id, fromCurrentFrame: startsAtCurrentFrame, time: CACurrentMediaTime())
                 if let audioProblem { show(notice: audioProblem) }
@@ -349,6 +368,7 @@ final class AppModel {
         guard case .on = recording, let recorder else { return cancelRecording(nil) }
         poses.setRecorder(nil)
         recorder.finish()
+        if recorder.lostFootage { show(notice: "The video couldn't be saved, but the camera move was.") }
         link?.stopRecording(take: recorder.take.id)
         self.recorder = nil
         recording = .off
@@ -426,11 +446,29 @@ final class AppModel {
         tracker?.setAperture(Float(value))
     }
 
+    // MARK: Green screen
+
+    private func updateGreenScreen(sending: Bool) {
+        poses.setFilming(greenScreen.isOn ? person : nil, strength: greenScreen.strength)
+        updateMovement()
+        if sending { link?.request(["t": "person", "on": greenScreen.isOn, "distance": greenScreen.sentDistance]) }
+        if !greenScreen.isOn {
+            person?.layer.isHidden = true
+            person?.clear()
+        }
+    }
+
+    /// Zooms Blender's camera to see exactly as much as the device's camera does.
+    func matchLens() {
+        guard let lens, viewSpread > 0, let filmed = poses.filmedSpread else { return }
+        setLens(lens * viewSpread / filmed)
+    }
+
     // MARK: Repositioning
 
     var isRepositioning = false
     /// Distance to what's under the fingers, and the width of the view per metre of distance.
-    @ObservationIgnored private var reach = (distance: 3.0, spread: 0.72)
+    @ObservationIgnored private var reach = (distance: 3.0, spread: 0.72, turn: 0.0)
 
     /// `point` runs from 0 to 1 across the picture.
     func beginReposition(at point: CGPoint) {
@@ -448,6 +486,22 @@ final class AppModel {
         reach.distance = distance
     }
 
+    /// The axis three fingers are sliding the scene along.
+    private(set) var slideAxis: SceneAxis?
+
+    /// `drag` is a share of the picture's width. The first call picks the axis, and it stays until `endSlide`.
+    func slide(_ drag: CGSize) {
+        guard recording == .off, let tracker else { return }
+        let across = reach.distance * reach.spread
+        let move = SIMD2(drag.width, -drag.height) * across
+        let axes = SceneAxis.directions(turn: reach.turn)
+        let axis = slideAxis ?? SceneAxis(rawValue: tracker.axis(along: move, axes: axes)) ?? .x
+        if slideAxis != axis { slideAxis = axis }
+        tracker.slide(move, along: axes[axis.rawValue])
+    }
+
+    func endSlide() { slideAxis = nil }
+
     // MARK: Lens
 
     static let lensRange = 12.0...200.0
@@ -464,6 +518,7 @@ final class AppModel {
     private func startTracking() {
         let tracker = Tracker(
             onPose: { [poses] in poses.send($0) },
+            onFrame: { [poses] in poses.send($0) },
             onStatus: { [weak self] status in Task { @MainActor in self?.tracking = status } })
         self.tracker = tracker
         tracker.setLocked(isLocked)
@@ -473,7 +528,10 @@ final class AppModel {
         tracker.start()
     }
 
-    private func updateMovement() { tracker?.setMovement(scale: movementScale, smoothing: smoothing) }
+    private func updateMovement() {
+        // Footage shows every shake, so the scene has to shake with it.
+        tracker?.setMovement(scale: movementScale, smoothing: greenScreen.isOn ? 0 : smoothing)
+    }
 
     /// Ignored during a take, where it would show up as a sudden roll.
     func updateOrientation() {
@@ -492,6 +550,9 @@ private final class PoseRouter: Sendable {
         var levelOn = false
         var onRoll: (@Sendable (Double) -> Void)?
         var count = 0
+        var person: GreenScreen?
+        var strength = 0.5
+        var filmedSpread: Double?
     }
     private let targets = OSAllocatedUnfairLock(initialState: Targets())
     func setLevel(_ on: Bool, onRoll: (@Sendable (Double) -> Void)? = nil) {
@@ -499,6 +560,16 @@ private final class PoseRouter: Sendable {
             $0.levelOn = on
             if let onRoll { $0.onRoll = onRoll }
         }
+    }
+    var filmedSpread: Double? { targets.withLock { $0.filmedSpread } }
+    func setFilming(_ person: GreenScreen?, strength: Double) {
+        targets.withLock { ($0.person, $0.strength) = (person, strength) }
+    }
+    func send(_ frame: CameraFrame) {
+        let now = targets.withLock { $0.filmedSpread = frame.uprightSpread; return $0 }
+        guard let person = now.person else { return }
+        person.add(frame, strength: now.strength)
+        now.recorder?.append(frame)
     }
     func setLink(_ link: Link?) { targets.withLock { $0.link = link } }
     func setRecorder(_ recorder: TakeRecorder?) { targets.withLock { $0.recorder = recorder } }

@@ -13,6 +13,10 @@ struct StoredTake: Sendable, Equatable {
     /// Written by version 0.2, which recorded less with each pose.
     var oldMotionFile: URL { folder.appending(path: "motion.bin") }
     var audioFile: URL { folder.appending(path: "audio.pcm") }
+    /// What the camera filmed in front of a green screen, and when each frame was taken.
+    var footageFile: URL { folder.appending(path: "footage.mov") }
+    var stampsFile: URL { folder.appending(path: "stamps.bin") }
+    var footageInfoFile: URL { folder.appending(path: "footage.json") }
     var headerFile: URL { folder.appending(path: "header.json") }
     var audioInfoFile: URL { folder.appending(path: "audio.json") }
     var deliveredFile: URL { folder.appending(path: "delivered") }
@@ -42,7 +46,10 @@ struct StoredTake: Sendable, Equatable {
         }
     }
 
-    func markDelivered() { try? Data().write(to: deliveredFile) }
+    func markDelivered() {
+        try? Data().write(to: deliveredFile)
+        try? FileManager.default.removeItem(at: footageFile)  // Too big to keep a second copy of.
+    }
     func delete() { try? FileManager.default.removeItem(at: folder) }
 }
 
@@ -56,6 +63,7 @@ final class TakeRecorder: @unchecked Sendable {
     private var samplesWritten = 0
     private var finished = false
     private var microphone: Microphone?
+    private var footage: FootageWriter?
 
     init(id: String = UUID().uuidString.lowercased(), root: URL = StoredTake.root) throws {
         take = StoredTake(id: id, root: root)
@@ -71,6 +79,14 @@ final class TakeRecorder: @unchecked Sendable {
             if !self.finished { try? self.motion.write(contentsOf: pose.payload) }
         }
     }
+
+    /// Call before the recorder gets its first frame.
+    func film(with settings: GreenScreenSettings) { footage = FootageWriter(take: take, settings: settings) }
+
+    func append(_ frame: CameraFrame) { footage?.append(frame) }
+
+    /// Whether filming was asked for but didn't work. Known after `finish`.
+    var lostFootage: Bool { footage?.failed ?? false }
 
     func setHeader(_ data: Data) throws { try data.write(to: take.headerFile, options: .atomic) }
 
@@ -111,6 +127,80 @@ final class TakeRecorder: @unchecked Sendable {
             finished = true
             try? motion.close()
             try? audio.close()
+        }
+        footage?.finish()
+    }
+}
+
+/// Saves camera frames as a movie. The movie runs at a steady rate, because Blender picks frames by number,
+/// and a list next to it says when each one was really taken.
+private final class FootageWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "blendercam.footage", qos: .userInitiated)
+    private let take: StoredTake
+    private let settings: GreenScreenSettings
+    private var writer: AVAssetWriter?
+    private var input: AVAssetWriterInput?
+    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var stamps: [Double] = []
+    private var waiting = 0
+    private let lock = NSLock()
+    private var finished = false
+    private(set) var failed = false
+
+    init(take: StoredTake, settings: GreenScreenSettings) {
+        self.take = take
+        self.settings = settings
+    }
+
+    func append(_ frame: CameraFrame) {
+        // ARKit stops delivering frames when too many are held on to.
+        guard lock.withLock({ waiting < 3 ? { waiting += 1; return true }() : false }) else { return }
+        queue.async {
+            defer { self.lock.withLock { self.waiting -= 1 } }
+            guard !self.finished, !self.failed else { return }
+            do {
+                if self.writer == nil { try self.start(with: frame) }
+                guard let input = self.input, input.isReadyForMoreMediaData else { return }
+                if self.adaptor?.append(frame.buffer, withPresentationTime: CMTime(value: CMTimeValue(self.stamps.count), timescale: 60)) == true {
+                    self.stamps.append(frame.time)
+                } else { self.failed = true }
+            } catch { self.failed = true }
+        }
+    }
+
+    private func start(with frame: CameraFrame) throws {
+        let width = CVPixelBufferGetWidth(frame.buffer), height = CVPixelBufferGetHeight(frame.buffer)
+        let writer = try AVAssetWriter(outputURL: take.footageFile, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            // Plenty of keyframes, so that scrubbing in Blender stays quick.
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: min(30_000_000, width * height * 11),
+                                              AVVideoMaxKeyFrameIntervalKey: 15, AVVideoAllowFrameReorderingKey: false]])
+        input.expectsMediaDataInRealTime = true
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input)
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        writer.startSession(atSourceTime: .zero)
+        let info: [String: Any] = ["spread": frame.spread, "turn": frame.turn, "strength": settings.strength,
+                                   "distance": settings.sentDistance]
+        try JSONSerialization.data(withJSONObject: info).write(to: take.footageInfoFile)
+        (self.writer, self.input, self.adaptor) = (writer, input, adaptor)
+    }
+
+    func finish() {
+        queue.sync {
+            guard !finished else { return }
+            finished = true
+            if let writer, writer.status == .writing {
+                input?.markAsFinished()
+                let done = DispatchSemaphore(value: 0)
+                writer.finishWriting { done.signal() }
+                if done.wait(timeout: .now() + 10) == .timedOut { failed = true }
+            }
+            if stamps.isEmpty || writer?.status != .completed { failed = true }
+            do { try stamps.withUnsafeBytes { try Data($0).write(to: take.stampsFile) } } catch { failed = true }
+            // The camera move is still good without the footage.
+            if failed { try? FileManager.default.removeItem(at: take.footageInfoFile) }
         }
     }
 }

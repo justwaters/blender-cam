@@ -108,11 +108,11 @@ private struct RepositionSurface: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(model: model) }
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+        let view = Surface()
         view.isMultipleTouchEnabled = true
         view.isAccessibilityElement = true
         view.accessibilityLabel = "Reposition"
-        view.accessibilityHint = "Drag to move, pinch to go closer, twist to turn"
+        view.accessibilityHint = "Drag to move, pinch to go closer, twist to turn, or drag with three fingers to move along one axis"
         let coordinator = context.coordinator
         let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.pan))
         pan.maximumNumberOfTouches = 2
@@ -121,7 +121,17 @@ private struct RepositionSurface: UIViewRepresentable {
             recognizer.delegate = coordinator
             view.addGestureRecognizer(recognizer)
         }
+        let slide = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.slide))
+        slide.minimumNumberOfTouches = 3
+        slide.maximumNumberOfTouches = 3
+        slide.delegate = coordinator
+        view.addGestureRecognizer(slide)
         return view
+    }
+
+    /// Three fingers would otherwise also bring up the system's undo and copy controls.
+    private final class Surface: UIView {
+        override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
     }
 
     func updateUIView(_ view: UIView, context: Context) { context.coordinator.picture = picture }
@@ -156,6 +166,24 @@ private struct RepositionSurface: UIViewRepresentable {
             gesture.setTranslation(.zero, in: gesture.view)
             guard gesture.state == .changed, picture.width > 0 else { return }
             model.reposition(drag: CGSize(width: moved.x / picture.width, height: moved.y / picture.width))
+        }
+
+        @objc func slide(_ gesture: UIPanGestureRecognizer) {
+            track(gesture)
+            let others = gesture.view?.gestureRecognizers?.filter { $0 !== gesture } ?? []
+            let moved = gesture.translation(in: gesture.view)
+            switch gesture.state {
+            case .began: others.forEach { $0.isEnabled = false }  // Fingers land one by one, so these may have started.
+            case .changed where picture.width > 0:
+                // A few points of travel show which way the drag goes.
+                guard model.slideAxis != nil || hypot(moved.x, moved.y) > 8 else { return }
+                gesture.setTranslation(.zero, in: gesture.view)
+                model.slide(CGSize(width: moved.x / picture.width, height: moved.y / picture.width))
+            case .ended, .cancelled, .failed:
+                others.forEach { $0.isEnabled = true }
+                model.endSlide()
+            default: break
+            }
         }
 
         @objc func pinch(_ gesture: UIPinchGestureRecognizer) {

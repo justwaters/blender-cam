@@ -7,8 +7,8 @@ settings:
     SWIFT_VERSION: "6.0"
     DEVELOPMENT_TEAM: ZM89DBVX2V
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 0.6.0
-    CURRENT_PROJECT_VERSION: 4
+    MARKETING_VERSION: 0.7.0
+    CURRENT_PROJECT_VERSION: 5
 targets:
   BlenderCam:
     type: application
@@ -29,7 +29,7 @@ targets:
         UILaunchScreen: {}
         ITSAppUsesNonExemptEncryption: false
         UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }
-        NSCameraUsageDescription: The camera tracks how you move and scans the pairing code. No video leaves your device.
+        NSCameraUsageDescription: The camera tracks how you move and scans the pairing code. With Green Screen on, it also films, and the video is only sent to Blender on your computer.
         NSMicrophoneUsageDescription: Records sound with your takes and sends it to Blender on your computer.
         NSLocalNetworkUsageDescription: BlendrCam connects to Blender on your computer.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

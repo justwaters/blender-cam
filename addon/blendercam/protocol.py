@@ -5,17 +5,20 @@ import hmac
 import json
 import struct
 
-VERSION = 3
+VERSION = 4
 
 JSON = 1   # both ways: UTF-8 object with a "t" key
 POSE = 2   # app -> Blender
 VIDEO = 3  # Blender -> app
 ACK = 4    # app -> Blender
+VIEW = 6   # Blender -> app: goes with the next video frame, while the app films a person
 CHUNK = 5  # app -> Blender: part of a take. Blender -> app, empty: ready for more
 
 HEADER = struct.Struct(">IB")          # length of (type + payload), type
 POSE_FMT = struct.Struct("<d10fB")     # time, x y z, qw qx qy qz, lens, focus, f-stop, flags
 VIDEO_HEADER = struct.Struct("<Id")    # frame id, time of the pose it shows
+
+VIEW_HEADER = struct.Struct("<IfHH")   # frame id, view width per metre of distance, mask width and height
 
 FLAG_REALIGN = 1   # tracking restarted: carry on from where the camera is now
 FLAG_RECENTER = 2  # user asked to go back to the starting position

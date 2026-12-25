@@ -1,4 +1,4 @@
-# BlenderCam protocol, version 3
+# BlenderCam protocol, version 4
 
 One TCP connection from the app to the add-on, default port 47800.
 
@@ -13,6 +13,7 @@ Payload numbers are little endian.
 | 4 ack | app → Blender | empty; sent once a video frame has been decoded |
 | 5 chunk | app → Blender | part of a take, up to 60,000 bytes |
 | 5 chunk | Blender → app | empty; one chunk was received |
+| 6 view | Blender → app | `u32 frame id, f32 spread, u16 width, u16 height`, then a mask as raw deflate |
 
 Poses are in metres in ARKit's gravity-aligned, Y-up world, already rotated for the interface
 orientation, and with the movement scale, smoothing and position lock applied. `lens` (mm), `focus`
@@ -24,8 +25,8 @@ gives the app its motion-to-picture delay. At most two video frames are unacknow
 
 The QR code holds `blendercam://pair?h=<hosts, comma separated>&p=<port>&t=<token>&n=<name>`.
 
-1. Add-on: `{"t":"hello","v":3,"nonce":N1}`
-2. App: `{"t":"auth","v":2,"nonce":N2,"mac":M,"device":name}`,
+1. Add-on: `{"t":"hello","v":4,"nonce":N1}`
+2. App: `{"t":"auth","v":4,"nonce":N2,"mac":M,"device":name}`,
    M = hex HMAC-SHA256(token, `client|N1|N2`)
 3. Add-on: `{"t":"welcome","name":name,"mac":M}`, M = HMAC(token, `server|N2|N1`),
    or `{"t":"denied","reason":"token"|"version"}`
@@ -37,15 +38,24 @@ HMAC-SHA256(key, `u64 counter (big endian)`, `u8 type`, payload). Each direction
 and its own key, HMAC-SHA256(token, `app-messages|N1|N2`) or `blender-messages|N1|N2`. A wrong signature
 ends the connection. Traffic is signed but **not encrypted**.
 
+## Green screen
+
+While `person` is on, a view message comes before each video frame with the same frame id. `spread` is the
+width of the view per metre of distance. The mask has one byte per pixel from the top left, where 255 means
+the scene is nearer than the person. Its size is 0×0 when the person goes in front of everything. The app
+removes the green itself, and shows the camera frame taken closest to the video frame's pose time.
+
 ## JSON messages after pairing
 
-- App: `{"t":"quality","value":"low"|"medium"|"high"}`, `{"t":"ping"}` (every second)
+- App: `{"t":"quality","value":"low"|"medium"|"high"}`, `{"t":"ping"}` (every second),
+  `person` (`on`, `distance` in metres or 0 for in front of everything)
 - App, ignored during a take except `focus`: `focus` (`x`, `y` from 0 to 1, from the top left), `depth` (`x`, `y`), `dof` (`on`),
   `camera` (`name`), `shading` (`value`), `spot-save`, `spot-go` and `spot-delete` (`id`), `take-play`,
   `take-stop`, `take-use` and `take-delete` (`take`), `take-star` (`take`, `on`), `take-rename` (`take`, `name`)
 - Add-on: `state` (problem, camera, lens, dof, fstop, focus in metres, shading), `library` (cameras, spots,
   takes, playing), `focus` (`from` and `to` in metres; the app makes the move so that it gets recorded),
-  `depth` (`distance` in metres to what's at that point, `spread`: width of the view per metre of distance),
+  `depth` (`distance` in metres to what's at that point, `spread`: width of the view per metre of distance, `turn`: how far
+  the device's room is turned around Z to fit the scene, in radians),
   `notice` (`text` to show), `{"t":"pong"}`
 
 ## Recording
@@ -61,6 +71,10 @@ The app stores the header, every pose message it produced and the sound, then se
 reconnecting: `{"t":"take","take":id,"header":{...},"motion":bytes,"audio":bytes,"audioStart":t,"rate":hz,"stride":49}`
 followed by the motion and then the audio as chunks, with at most two unconfirmed. Motion is pose payloads
 back to back. Audio is mono 16-bit PCM whose first sample was heard at `audioStart`.
+
+With a green screen, `stamps` and `footage` give the sizes of two more parts that follow the audio: when
+each movie frame was taken (`f64` each), and the movie. `footageInfo` has `spread`, `turn` (degrees
+anticlockwise to make it upright), `strength` of the key and `distance` as in `person`.
 
 The add-on answers `{"t":"take-saved","take":id,"name":text}` or `{"t":"take-failed","take":id,"reason":text}`.
 Sending a take again is safe: it is recognised by its id.

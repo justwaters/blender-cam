@@ -93,6 +93,59 @@ struct FocusPanel: View {
     }
 }
 
+struct GreenScreenPanel: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        let settings = model.greenScreen
+        PanelBox {
+            HStack {
+                Text("Green Screen").foregroundStyle(.white.opacity(0.7))
+                Spacer()
+                Button("Match Lens") { model.matchLens() }
+                    .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                    .disabled(!settings.isOn)
+                    .accessibilityHint("Sets the focal length so Blender sees as much as this device's camera")
+                Toggle("Green screen", isOn: $model.greenScreen.isOn).labelsHidden().tint(.yellow)
+                    .disabled(model.person == nil)
+                    .accessibilityIdentifier("green-screen-on")
+            }
+            Group {
+                HStack {
+                    Text("Remove").foregroundStyle(.white.opacity(0.7))
+                    Slider(value: $model.greenScreen.strength, in: 0...1) { Text("How much green to remove") }
+                    Text("\(Int((settings.strength * 100).rounded()))%").foregroundStyle(.yellow)
+                        .frame(width: 44, alignment: .trailing)
+                }
+                HStack {
+                    Picker("Person", selection: $model.greenScreen.isPlaced) {
+                        Text("In Front").tag(false)
+                        Text("Distance").tag(true)
+                    }
+                    .pickerStyle(.segmented).frame(maxWidth: settings.isPlaced ? 210 : .infinity)
+                    if settings.isPlaced {
+                        Slider(value: Binding { log2(settings.distance) } set: { model.greenScreen.distance = pow(2, $0) },
+                               in: log2(GreenScreenSettings.range.lowerBound)...log2(GreenScreenSettings.range.upperBound)) {
+                            Text("Distance to the person")
+                        }
+                        Text(distance).foregroundStyle(.yellow).frame(width: 52, alignment: .trailing)
+                    }
+                }
+            }
+            .disabled(!settings.isOn)
+        }
+        .disabled(model.recording != .off)
+    }
+
+    private var distance: String {
+        let metres = model.greenScreen.distance
+        let isMetric = Locale.current.measurementSystem == .metric
+        let value = isMetric ? metres : metres / 0.3048
+        return value.formatted(.number.precision(.fractionLength(value < 10 ? 1 : 0))) + (isMetric ? " m" : " ft")
+    }
+}
+
 private struct PanelBox<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {

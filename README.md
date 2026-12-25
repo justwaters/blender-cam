@@ -2,7 +2,7 @@
 
 Use an iPhone or iPad as a tracked virtual camera in Blender. Walk 1 ft and the camera moves 1 ft.
 
-**Status:** early. Recording real video alongside the camera move is planned.
+**Status:** early.
 
 ## Install
 
@@ -41,8 +41,11 @@ Choose your device and run.
 - **Focus:** tap the picture to focus there. Focus pulls and aperture changes are part of the take. The
   blur shows in Blender's camera view and in renders, but not in the app's live view.
 - **Reposition** (the hand): move your place in the scene without walking. Drag to slide, pinch to go
-  closer or further, and twist two fingers to turn the scene around what you're touching. Not available
-  during a take.
+  closer or further, and twist two fingers to turn the scene around what you're touching. Drag with
+  three fingers to move along one axis, whichever of Blender's X, Y and Z is closest to your drag. Look
+  straight down to choose between X and Y, or level for Z. Not available during a take.
+- **Green Screen** (the person): films someone in front of a green screen and shows them in your scene. See
+  below.
 - **Spots:** return to the starting position, or save places in the scene to jump back to. Spots are
   stored in the .blend file.
 - **Camera name:** switches between the scene's cameras.
@@ -50,6 +53,30 @@ Choose your device and run.
   quality.
 - **Settings > Focal Lengths:** choose up to 8 focal lengths for the viewfinder. The app suggests the ones
   that match your device's own cameras, and you can add any length from 12 to 200 mm.
+
+**Green screen**
+
+Turn on Green Screen and point the device at the person. The app removes the green live, and each take saves
+the footage along with the camera move.
+
+- **Remove:** how much green to take out. Raise it if parts of the screen show, and lower it if the person
+  gets see-through.
+- **In Front** puts the person over the whole scene. **Distance** sets how far away they are, so that objects
+  nearer than that cover them. It stays the same during a take, even if you walk closer.
+- **Match Lens** sets the focal length so that Blender sees as much as the device's camera. At a wider focal
+  length, the person is cut off where the camera's picture ends.
+- Keep the movement scale at 1×, so the person and the scene move together. Smoothing is off while filming.
+- Tracking needs detail to follow. Keep the floor or some of the room in view, or put a few marks on the
+  green screen in another shade of green.
+
+In Blender, the person is on a card attached to the camera. It shows in Material Preview, Rendered and
+renders, but not in Solid, and it's hidden while the device moves the camera. To adjust the key, change the
+Green Screen Key node in the card's material. To put the person at another distance, change the card's Z
+location and scale by the same factor. With depth of field on, use Distance, because a card right in front
+of the camera is out of focus.
+
+Footage is saved in a `blendercam_footage` folder next to your .blend file. If you haven't saved the file
+yet, it goes in the add-on's own folder, so save first. Expect up to about 200 MB per minute.
 
 **Takes**
 

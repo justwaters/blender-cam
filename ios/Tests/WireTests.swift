@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import simd
 import Testing
@@ -147,4 +148,121 @@ private func pose(_ x: Float, at time: TimeInterval = 0) -> Pose {
     // A 24 mm equivalent 4:3 camera sees about 71.6 degrees across.
     #expect(abs(try #require(BuiltInLens.equivalent(horizontalDegrees: 71.6)) - 24) < 0.1)
     #expect(BuiltInLens.equivalent(horizontalDegrees: 0) == nil)
+}
+
+@Test func threeFingersSlideAlongOneAxis() {
+    var rig = MotionRig()
+    let axes = SceneAxis.directions(turn: 0)
+    // Looking straight down with the top of the device towards the scene's Y.
+    let down = simd_quatf(angle: -.pi / 2, axis: [1, 0, 0])
+    _ = rig.apply(Pose(time: 0, position: .zero, rotation: down))
+    #expect(rig.axis(along: [1, 0.3], axes: axes) == 0)
+    #expect(rig.axis(along: [0.3, 1], axes: axes) == 1)
+    // The scene follows the fingers to the right, so the camera goes left, and never off the axis.
+    rig.slide([1, 0.3], along: axes[0])
+    #expect(simd_distance(rig.apply(Pose(time: 0, position: .zero, rotation: down)).position, [-1, 0, 0]) < 1e-5)
+
+    // Looking level, up and down is Z.
+    rig = MotionRig()
+    _ = rig.apply(pose(0))
+    #expect(rig.axis(along: [0.2, 1], axes: axes) == 2)
+    #expect(rig.axis(along: [1, 0.2], axes: axes) == 0)
+    // With the room turned a quarter circle, right in the picture is the scene's Y.
+    #expect(rig.axis(along: [1, 0.2], axes: SceneAxis.directions(turn: .pi / 2)) == 1)
+}
+
+private func color(_ pixels: [UInt8], _ x: Int, _ y: Int, width: Int) -> [Int] {
+    pixels[(y * width + x) * 4..<(y * width + x) * 4 + 4].map(Int.init)
+}
+
+private func viewPayload(spread: Float, width: UInt16 = 0, height: UInt16 = 0, cover: Data = Data()) throws -> Data {
+    var data = Data([7, 0, 0, 0])
+    withUnsafeBytes(of: spread.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+    withUnsafeBytes(of: width.littleEndian) { data.append(contentsOf: $0) }
+    withUnsafeBytes(of: height.littleEndian) { data.append(contentsOf: $0) }
+    if !cover.isEmpty { data.append(try (cover as NSData).compressed(using: .zlib) as Data) }
+    return data
+}
+
+@Test func greenScreenKeepsOnlyThePerson() throws {
+    let screen = try #require(GreenScreen())
+    let frame = try #require(CameraFrame.example(time: .pi))  // The person stands in the middle.
+    screen.add(frame, strength: 0.5, wait: true)
+    // Blender sees half as much as the camera, so the person looks twice as large.
+    let view = try #require(PersonView(payload: viewPayload(spread: 0.6)))
+    #expect(view.frame == 7 && view.width == 0)
+    let pixels = try #require(screen.snapshot(view: view, pictureAspect: 4.0 / 3, width: 400, height: 300))
+    let body = color(pixels, 200, 280, width: 400)
+    #expect(body[3] == 255 && abs(body[2] - 200) < 8 && abs(body[1] - 120) < 8 && abs(body[0] - 90) < 8, "\(body)")
+    #expect(color(pixels, 20, 280, width: 400) == [0, 0, 0, 0])
+    #expect(color(pixels, 296, 280, width: 400)[3] == 255)  // 0.17 / 0.6 * 300 * 2 = 102 points wide each way
+    #expect(color(pixels, 310, 280, width: 400)[3] == 0)
+
+    // The right half of the scene is nearer than the person.
+    let cover = Data((0..<8).map { $0 % 4 < 2 ? 0 : 255 })
+    let hidden = try #require(PersonView(payload: viewPayload(spread: 0.6, width: 4, height: 2, cover: cover)))
+    let partly = try #require(screen.snapshot(view: hidden, pictureAspect: 4.0 / 3, width: 400, height: 300))
+    #expect(color(partly, 130, 280, width: 400)[3] == 255)
+    #expect(color(partly, 270, 280, width: 400) == [0, 0, 0, 0])
+}
+
+@Test func greenScreenTurnsWithTheDevice() throws {
+    let screen = try #require(GreenScreen())
+    // Upright, the left edge of the sensor's picture is at the top, so the head at its top is on the right.
+    let frame = try #require(CameraFrame.example(time: .pi, turn: CameraFrame.turn(for: .portrait)))
+    #expect(abs(frame.uprightSpread - 0.9) < 1e-9)
+    screen.add(frame, strength: 0.5, wait: true)
+    let view = try #require(PersonView(payload: viewPayload(spread: 0.9)))
+    let pixels = try #require(screen.snapshot(view: view, pictureAspect: 0.75, width: 300, height: 400))
+    #expect(color(pixels, 20, 200, width: 300)[3] == 255)   // Feet
+    #expect(color(pixels, 210, 200, width: 300)[3] == 255)  // Head
+    #expect(color(pixels, 290, 200, width: 300)[3] == 0)
+}
+
+@Test func greenScreenShowsTheMatchingMoment() {
+    #expect(GreenScreen.nearest([0, 1, 2, 3], to: 1.9) == 2)
+    #expect(GreenScreen.nearest([0, 0], to: 1) == nil)
+    #expect(PersonView(payload: Data([1, 2, 3])) == nil)
+}
+
+@Test func filmingSavesFramesAndTheirTimes() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let recorder = try TakeRecorder(root: root)
+    recorder.film(with: GreenScreenSettings(isOn: true, isPlaced: true, distance: 4))
+    let times = (0..<12).map { 100 + Double($0) / 30 }
+    for time in times {
+        recorder.append(try #require(CameraFrame.example(time: time)))
+        try await Task.sleep(for: .milliseconds(33))
+    }
+    recorder.finish()
+    #expect(!recorder.lostFootage)
+    let stamps = try Data(contentsOf: recorder.take.stampsFile).withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+    #expect(stamps.count > 6 && Set(stamps).isSubset(of: times) && stamps == stamps.sorted())
+    let video = AVURLAsset(url: recorder.take.footageFile)
+    let track = try #require(try await video.loadTracks(withMediaType: .video).first)
+    let (size, length) = try await (track.load(.naturalSize), video.load(.duration))
+    #expect(size == CGSize(width: 640, height: 480))
+    #expect(abs(length.seconds * 60 - Double(stamps.count)) < 1.1)
+    let info = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: recorder.take.footageInfoFile)) as? [String: Double])
+    #expect(info["distance"] == 4 && info["spread"] == 1.2)
+}
+
+@Test func filmingKeepsUpWithTheCamera() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let recorder = try TakeRecorder(root: root)
+    recorder.film(with: GreenScreenSettings(isOn: true))
+    let example = try #require(CameraFrame.example(time: 0, width: 1920, height: 1440))
+    let clock = ContinuousClock(), start = clock.now
+    for i in 0..<90 {
+        var frame = example
+        frame.time = 100 + Double(i) / 60
+        recorder.append(frame)
+        try await clock.sleep(until: start + .seconds(Double(i + 1) / 60))
+    }
+    recorder.finish()
+    let count = try Data(contentsOf: recorder.take.stampsFile).count / 8
+    #expect(!recorder.lostFootage && count >= 75, "\(count) of 90 frames")
+    print("FOOTAGE \(count) of 90 frames")
 }

@@ -14,7 +14,7 @@ import gpu
 import numpy as np
 from mathutils import Matrix, Vector
 
-from . import motion, protocol as P, takes
+from . import motion, person, protocol as P, takes
 from .server import Server, lan_addresses
 
 PORT = 47800
@@ -81,6 +81,85 @@ def fast_preview(scene):
             eevee.taa_samples = samples
         if blur:
             render.use_motion_blur = True
+
+
+class Silhouette:
+    """Draws objects black on white, for telling what's nearer than the person.
+
+    Changing a viewport's shading makes Blender redraw all of its window, so this borrows a viewport from a
+    workspace that isn't on screen and leaves it set up while someone is being filmed. Without one, it
+    has to switch the visible viewport back and forth for every frame."""
+
+    LOOK = {"light": "FLAT", "color_type": "SINGLE", "single_color": (0, 0, 0), "background_type": "VIEWPORT",
+            "background_color": (1, 1, 1), "show_xray": False, "show_cavity": False, "show_shadows": False,
+            "show_object_outline": False}
+
+    def __init__(self):
+        self.screen = None  # By name, because pointers to screens don't survive opening a file.
+        self.kept = None
+
+    @staticmethod
+    def _viewport(screen):
+        return next((a.spaces.active for a in screen.areas if a.type == "VIEW_3D"), None) if screen else None
+
+    def _borrow(self):
+        visible = {w.screen.name for w in bpy.context.window_manager.windows}
+        if self.screen and self.screen not in visible:
+            space = self._viewport(bpy.data.screens.get(self.screen))
+            if space:
+                return space
+        self.give_back()
+        for screen in bpy.data.screens:
+            space = self._viewport(screen)
+            if space and screen.name not in visible and not space.local_view:
+                self.screen = screen.name
+                self.kept = self._apply(space), space.overlay.show_overlays
+                space.overlay.show_overlays = False
+                return space
+        return None
+
+    def _apply(self, space):
+        shading = space.shading
+        kind = shading.type
+        shading.type = "SOLID"  # Some of the others can only be set in Solid.
+        kept = {}
+        for key, value in self.LOOK.items():
+            old = getattr(shading, key)
+            kept[key] = tuple(old) if isinstance(value, tuple) else old
+            setattr(shading, key, value)
+        return kind, kept
+
+    @staticmethod
+    def _restore(space, kept):
+        kind, values = kept
+        for key, value in values.items():
+            setattr(space.shading, key, value)
+        space.shading.type = kind
+
+    def give_back(self):
+        """Also called before saving, so the file never contains the borrowed look."""
+        space = self._viewport(bpy.data.screens.get(self.screen)) if self.screen else None
+        if space and self.kept:
+            self._restore(space, self.kept[0])
+            space.overlay.show_overlays = self.kept[1]
+        self.screen = self.kept = None
+
+    def draw(self, offscreen, scene, view_layer, space, region, view, projection):
+        borrowed = self._borrow()
+        kept = None if borrowed else self._apply(space)
+        try:
+            offscreen.draw_view3d(scene, view_layer, borrowed or space, region, view, projection)
+        finally:
+            if kept:
+                self._restore(space, kept)
+
+
+def cut_off(projection, near, far):
+    """The same view, without anything further than `far`."""
+    result = projection.copy()
+    result[2][2] = -(far + near) / (far - near)
+    result[2][3] = -2 * far * near / (far - near)
+    return result
 
 
 def is_playing():
@@ -152,7 +231,9 @@ class Session:
         self.camera_name = None
         self.start_matrices = {}  # Where each camera was when the device first took it over
         self.playing = None
+        self.silhouette = Silhouette()
         self._reset(None)
+        bpy.app.handlers.save_pre.append(self._before_save)
         bpy.app.timers.register(self.tick, persistent=True)
 
     def _reset(self, client):
@@ -172,7 +253,13 @@ class Session:
         self.state = None
         self.problem = None
         self.next_frame = 0.0
+        self.silhouette.give_back()
+        self.person = None  # While the app films someone: how far away they are, or 0 for in front
+        self.cover = None  # Offscreen for what's nearer than the person
         self.offscreen = None  # Freed by Blender when the last reference goes.
+
+    def _before_save(self, *_):
+        self.silhouette.give_back()
 
     @property
     def device(self):
@@ -182,9 +269,12 @@ class Session:
         self.running = False
         if self.playing:
             self._stop_playback()
+        self._show_person(always=True)
         if bpy.app.timers.is_registered(self.tick):
             bpy.app.timers.unregister(self.tick)
         self.server.stop()
+        if self._before_save in bpy.app.handlers.save_pre:
+            bpy.app.handlers.save_pre.remove(self._before_save)
         self._reset(None)
 
     def tick(self):
@@ -204,6 +294,7 @@ class Session:
                 return 0.1
             self._handle_events(client)
             self._watch_playback()
+            self._show_person()
             self._apply_poses(client)
             if client.uploads and not self.recording:
                 self._save_take(client, client.uploads.popleft())
@@ -219,6 +310,10 @@ class Session:
             event = client.events.popleft()
             if event.get("t") == "quality" and event.get("value") in QUALITY:
                 self.quality = event["value"]
+            elif event.get("t") == "person":
+                self.person = max(0.0, float(event.get("distance") or 0)) if event.get("on") else None
+                if not self.person:
+                    self.silhouette.give_back()
             elif event.get("t") == "record" and self.recording is None:
                 self._begin(client, event)
             elif event.get("t") == "stop" and self.recording:
@@ -275,8 +370,9 @@ class Session:
         elif kind == "depth":  # Lets the scene follow the user's fingers while they reposition it.
             frame = camera.data.view_frame(scene=scene)
             distance = focus_distance(scene, camera, float(event["x"]), float(event["y"]))
+            offset = self.aligner.offset
             self.server.send_json(client, {
-                "t": "depth", "spread": (frame[0] - frame[3]).length / max(1e-6, -frame[0].z),
+                "t": "depth", "turn": offset.to_euler().z if offset else 0, "spread": (frame[0] - frame[3]).length / max(1e-6, -frame[0].z),
                 "distance": (distance or camera.data.dof.focus_distance) * scene.unit_settings.scale_length})
         elif kind == "dof":
             camera.data.dof.use_dof = bool(event.get("on"))
@@ -434,6 +530,17 @@ class Session:
             if bpy.ops.ed.undo_push.poll():
                 bpy.ops.ed.undo_push(message=message)
 
+    def _show_person(self, always=False):
+        """A take's card would block the view of the next shot, and Solid can't show it as footage."""
+        scene = bpy.context.scene
+        camera = scene.camera
+        if camera is None or not person.cards(scene):
+            return
+        action = camera.animation_data and camera.animation_data.action
+        viewport = find_viewport()
+        person.show(scene, action.get(takes.KEY) if action else None, always or bool(
+            self.reviewing(camera) and viewport and viewport[1].shading.type != "SOLID"))
+
     def reviewing(self, camera):
         """Playing back a take: the device must not override it."""
         if self.recording:
@@ -543,10 +650,11 @@ class Session:
                 projection = camera.calc_matrix_camera(view_layer.depsgraph, x=width, y=height)
                 self.offscreen.draw_view3d(scene, view_layer, space, region, view, projection,
                                            do_color_management=True)
+                filmed = self._draw_cover(scene, view_layer, space, region, view, projection)
         finally:
             if overlays:
                 space.overlay.show_overlays = True
-        self.pending = (self.pose_time, jpeg_quality)
+        self.pending = (self.pose_time, jpeg_quality, filmed)
         # Collecting a Solid frame on a later tick lets the GPU work while Blender draws its own
         # window, for about 60% more frames. EEVEE frames would only arrive later.
         if space.shading.type != "SOLID":
@@ -555,16 +663,38 @@ class Session:
         # Leave Blender time to draw its own window and react to input.
         self.next_frame = now + spent + max(0.008, spent / 4)
 
-    def _collect(self, client):
-        (stamp, jpeg_quality), self.pending = self.pending, None
-        width, height = self.offscreen.width, self.offscreen.height
-        with self.offscreen.bind():
+    def _draw_cover(self, scene, view_layer, space, region, view, projection):
+        """Returns (view width per metre, whether there's a silhouette of what's nearer than the person)."""
+        if self.person is None:
+            return None
+        spread = 2 / projection[0][0]
+        data = scene.camera.data
+        near = data.clip_start
+        far = self.person / scene.unit_settings.scale_length
+        if far <= near or data.type != "PERSP":
+            return spread, False
+        size = self.offscreen.width // 2, self.offscreen.height // 2
+        if self.cover is None or (self.cover.width, self.cover.height) != size:
+            self.cover = gpu.types.GPUOffScreen(*size)
+        self.silhouette.draw(self.cover, scene, view_layer, space, region, view, cut_off(projection, near, far))
+        return spread, True
+
+    @staticmethod
+    def _read(offscreen):
+        width, height = offscreen.width, offscreen.height
+        with offscreen.bind():
             buffer = gpu.state.active_framebuffer_get().read_color(
                 0, 0, width, height, 4, 0, "UBYTE")
         buffer.dimensions = width * height * 4
-        pixels = np.array(buffer, dtype=np.uint8).reshape(height, width, 4)
+        return np.array(buffer, dtype=np.uint8).reshape(height, width, 4)
+
+    def _collect(self, client):
+        (stamp, jpeg_quality, filmed), self.pending = self.pending, None
+        pixels = self._read(self.offscreen)
+        if filmed:
+            filmed = filmed[0], 255 - self._read(self.cover)[..., 0] if filmed[1] else None
         self.frame_id = (self.frame_id + 1) & 0xFFFFFFFF
-        self.server.send_frame(client, pixels, jpeg_quality, self.frame_id, stamp)
+        self.server.send_frame(client, pixels, jpeg_quality, self.frame_id, stamp, filmed)
 
 
 def redraw_panels():

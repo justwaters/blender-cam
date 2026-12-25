@@ -4,13 +4,13 @@ import os
 import re
 import tempfile
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import bpy
 import numpy as np
 from mathutils import Matrix
 
-from . import motion, protocol as P
+from . import motion, person, protocol as P
 
 KEY = "blendercam_take"  # Custom property marking the actions and strips that belong to a take.
 SAMPLE = np.dtype([("time", "<f8"), ("pos", "<f4", 3), ("rot", "<f4", 4), ("lens", "<f4"),
@@ -30,9 +30,12 @@ class Upload:
     audio_start: float
     audio_rate: int
     stride: int = 0
+    stamps_path: str = ""  # When each frame of the footage was taken
+    footage_path: str = ""
+    footage: dict = field(default_factory=dict)
 
     def discard(self):
-        for path in (self.motion_path, self.audio_path):
+        for path in filter(None, (self.motion_path, self.audio_path, self.stamps_path, self.footage_path)):
             try:
                 os.remove(path)
             except OSError:
@@ -81,6 +84,7 @@ def activate(scene, action):
     for strip in strips(scene):
         if KEY in strip:
             strip.mute = strip[KEY] != action[KEY]
+    person.show(scene, action[KEY])
 
 
 def lens_action(action):
@@ -99,12 +103,16 @@ def rename(scene, action, name):
     for strip in strips(scene):
         if strip.get(KEY) == action[KEY]:
             strip.name = action.name
+    for card in person.cards(scene):
+        if card.get(KEY) == action[KEY]:
+            card.name = action.name + " Person"
 
 
 def delete(scene, action):
-    """Removes a take from the .blend. Its sound file stays on disk, so undo can bring it back."""
+    """Removes a take from the .blend. Its sound and footage stay on disk, so undo can bring it back."""
     for strip in [s for s in strips(scene) if s.get(KEY) == action[KEY]]:
         strips(scene).remove(strip)
+    person.delete(scene, action[KEY])
     lens = lens_action(action)
     if lens:
         bpy.data.actions.remove(lens)
@@ -250,6 +258,8 @@ def build(scene, upload):
     action["blendercam_seconds"] = count / header["fps"]
 
     add_audio(scene, upload, name, header, count)
+    if upload.footage:
+        person.add(scene, camera, upload, name, frames, wanted, new_curves)
     activate(scene, action)
     return action
 

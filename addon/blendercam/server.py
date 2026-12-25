@@ -11,6 +11,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import zlib
 
 import numpy as np
 
@@ -23,6 +24,7 @@ MAX_PENDING_HANDSHAKES = 8
 MAX_FRAMES_IN_FLIGHT = 2
 MAX_MOTION_BYTES = 64 << 20
 MAX_AUDIO_BYTES = 1 << 30
+MAX_FOOTAGE_BYTES = 16 << 30
 
 
 def lan_addresses():
@@ -74,42 +76,43 @@ class Client:
 
 
 class Receiver:
-    """Writes an incoming take to temporary files: motion first, then audio."""
+    """Writes an incoming take to temporary files, one after the other."""
+
+    PARTS = (("motion", MAX_MOTION_BYTES), ("audio", MAX_AUDIO_BYTES),
+             ("stamps", MAX_MOTION_BYTES), ("footage", MAX_FOOTAGE_BYTES))
 
     def __init__(self, message):
-        self.motion_left = int(message["motion"])
-        self.audio_left = int(message["audio"])
-        if not (0 <= self.motion_left <= MAX_MOTION_BYTES and 0 <= self.audio_left <= MAX_AUDIO_BYTES):
+        self.left = [int(message.get(name, 0)) for name, _ in self.PARTS]
+        if any(not 0 <= size <= limit for size, (_, limit) in zip(self.left, self.PARTS)):
             raise ValueError("take too large")
-        if not isinstance(message["header"], dict):
+        info = message.get("footageInfo") or {}
+        if not isinstance(message["header"], dict) or not isinstance(info, dict):
             raise ValueError("bad take header")
         # The id ends up in file names.
         if not re.fullmatch(r"[0-9a-f-]{8,64}", str(message["take"])):
             raise ValueError("bad take id")
-        values = (str(message["take"]), message["header"], float(message.get("audioStart", 0)),
-                  int(message.get("rate", 0)))
+        values = (float(message.get("audioStart", 0)), int(message.get("rate", 0)), int(message.get("stride", 0)))
         paths = []
         self.files = []
-        for suffix in (".motion", ".pcm"):
-            fd, path = tempfile.mkstemp(prefix="blendercam_", suffix=suffix)
+        for name, _ in self.PARTS:
+            fd, path = tempfile.mkstemp(prefix="blendercam_", suffix="." + name)
             paths.append(path)
             self.files.append(os.fdopen(fd, "wb"))
-        self.upload = Upload(values[0], values[1], *paths, values[2], values[3],
-                             int(message.get("stride", 0)))
+        self.upload = Upload(str(message["take"]), message["header"], paths[0], paths[1], *values,
+                             paths[2], paths[3], info if self.left[3] else {})
 
     @property
     def done(self):
-        return not self.motion_left and not self.audio_left
+        return not any(self.left)
 
     def write(self, data):
-        part = data[:self.motion_left]
-        self.files[0].write(part)
-        self.motion_left -= len(part)
-        rest = data[len(part):]
-        if len(rest) > self.audio_left:
+        for i, file in enumerate(self.files):
+            part = data[:self.left[i]]
+            file.write(part)
+            self.left[i] -= len(part)
+            data = data[len(part):]
+        if data:
             raise ValueError("take longer than announced")
-        self.files[1].write(rest)
-        self.audio_left -= len(rest)
 
     def close(self):
         for f in self.files:
@@ -163,10 +166,11 @@ class Server:
         client = self.client
         return client is not None and client.in_flight < MAX_FRAMES_IN_FLIGHT
 
-    def send_frame(self, client, pixels, quality, frame_id, pose_time):
+    def send_frame(self, client, pixels, quality, frame_id, pose_time, view=None):
+        """view: (view width per metre of distance, what covers the person or None)"""
         with client.lock:
             client.in_flight += 1
-        client.outbox.put(("frame", pixels, quality, frame_id, pose_time))
+        client.outbox.put(("frame", pixels, quality, frame_id, pose_time, view))
 
     def send_json(self, client, obj):
         client.outbox.put(("json", obj))
@@ -294,7 +298,9 @@ class Server:
                 if item[0] == "chunk":
                     client.sock.sendall(client.outgoing.pack(P.CHUNK))
                     continue
-                _, pixels, quality, frame_id, pose_time = item
+                _, pixels, quality, frame_id, pose_time, view = item
+                if view:
+                    client.sock.sendall(client.outgoing.pack(P.VIEW, encode_view(frame_id, *view)))
                 jpeg = encode_jpeg(pixels, quality, path)
                 header = P.VIDEO_HEADER.pack(frame_id, pose_time)
                 client.sock.sendall(client.outgoing.pack(P.VIDEO, header + jpeg))
@@ -310,6 +316,15 @@ def hang_up(sock):
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+
+
+def encode_view(frame_id, spread, cover):
+    height, width = cover.shape if cover is not None else (0, 0)
+    header = P.VIEW_HEADER.pack(frame_id, spread, width, height)
+    if cover is None:
+        return header
+    packer = zlib.compressobj(1, zlib.DEFLATED, -15)  # Raw deflate, which is what Apple calls zlib.
+    return header + packer.compress(np.ascontiguousarray(cover[::-1])) + packer.flush()
 
 
 def encode_jpeg(pixels, quality, path):

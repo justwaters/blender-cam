@@ -3,7 +3,7 @@ import SwiftUI
 /// Laid out like a camera: picture edge to edge, shutter under the right thumb, lenses along the bottom.
 struct ViewfinderView: View {
     @Environment(AppModel.self) private var model
-    enum Panel { case movement, focus }
+    enum Panel { case movement, focus, greenScreen }
     @State private var isWide = true
     @State private var panel: Panel?
     @State private var showsTakes = false
@@ -40,6 +40,7 @@ struct ViewfinderView: View {
             switch UserDefaults.standard.string(forKey: "showPanel") {
             case "movement": panel = .movement
             case "focus": panel = .focus
+            case "green": panel = .greenScreen
             case "takes": showsTakes = true
             case "settings", "lenses": showsSettings = true
             case "reposition": model.isRepositioning = true
@@ -70,15 +71,23 @@ struct ViewfinderView: View {
             .foregroundStyle(.white)
         } else if model.isRepositioning {
             HStack(spacing: 14) {
-                Text("Drag to move · Pinch to go closer · Twist to turn")
+                if let axis = model.slideAxis {
+                    Text("Moving along \(["X", "Y", "Z"][axis.rawValue])").fontWeight(.semibold)
+                        .foregroundStyle([Color.red, .green, .blue][axis.rawValue].mix(with: .white, amount: 0.3))
+                } else {
+                    Text("Drag to move · Pinch to go closer · Twist to turn\nThree fingers move along one axis")
+                        .multilineTextAlignment(.center)
+                }
                 Button("Done") { model.isRepositioning = false }.fontWeight(.semibold).foregroundStyle(.yellow)
             }
-            .font(.subheadline).padding(.horizontal, 18).frame(minHeight: 46)
+            .font(.subheadline).padding(.horizontal, 22).padding(.vertical, 6).frame(minHeight: 46)
             .background(.black.opacity(0.65), in: .capsule)
+            .sensoryFeedback(.selection, trigger: model.slideAxis)
         } else {
             switch panel {
             case .movement: MovementPanel()
             case .focus: FocusPanel()
+            case .greenScreen: GreenScreenPanel()
             case nil: LensControl()
             }
         }
@@ -86,7 +95,7 @@ struct ViewfinderView: View {
 
     private var tools: some View {
         @Bindable var model = model
-        return VStack(spacing: 12) {
+        return VStack(spacing: isWide ? 8 : 12) {  // Six fit on the smallest iPhone.
             RoundToggle(isOn: $model.isLocked, on: "lock.fill", off: "lock.open", label: "Lock position")
             panelButton(.movement, "Movement", isActive: model.movementScale != 1 || model.smoothing >= 0.01) { tint in
                 if model.movementScale == 1 {
@@ -96,6 +105,10 @@ struct ViewfinderView: View {
                 }
             }
             panelButton(.focus, "Focus", isActive: model.scene.dof == true) { RoundIcon("camera.aperture", tint: $0) }
+            panelButton(.greenScreen, "Green screen", isActive: model.greenScreen.isOn) {
+                RoundIcon("person.crop.rectangle.fill", tint: $0)
+            }
+            .accessibilityIdentifier("green-screen")
             RoundToggle(isOn: $model.isRepositioning, on: "hand.draw.fill", off: "hand.draw", label: "Reposition")
                 .disabled(!model.hasPicture || model.recording != .off || model.library.playing != nil)
             SpotsMenu().disabled(model.recording != .off)
@@ -124,6 +137,15 @@ struct ViewfinderView: View {
                 .accessibilityLabel("Takes")
                 .disabled(model.recording != .off)
         }
+    }
+}
+
+private extension Color {
+    /// `mix(with:by:)` needs iOS 18.
+    func mix(with other: Color, amount: Double) -> Color {
+        let a = resolve(in: EnvironmentValues()), b = other.resolve(in: EnvironmentValues()), t = Float(amount)
+        return Color(red: Double(a.red + (b.red - a.red) * t), green: Double(a.green + (b.green - a.green) * t),
+                     blue: Double(a.blue + (b.blue - a.blue) * t))
     }
 }
 
@@ -419,7 +441,7 @@ private struct LiveView: UIViewRepresentable {
     let model: AppModel
 
     func makeUIView(context: Context) -> Host {
-        let view = Host(picture: model.picture)
+        let view = Host(picture: model.picture, person: model.person?.layer)
         view.onLayout = { [weak model] in model?.updateOrientation() }
         model.orientation = { [weak view] in view?.window?.windowScene?.effectiveGeometry.interfaceOrientation }
         return view
@@ -429,12 +451,15 @@ private struct LiveView: UIViewRepresentable {
 
     final class Host: UIView {
         private let picture: CALayer
+        private let person: CAMetalLayer?
         var onLayout: (() -> Void)?
 
-        init(picture: CALayer) {
+        init(picture: CALayer, person: CAMetalLayer?) {
             self.picture = picture
+            self.person = person
             super.init(frame: .zero)
             layer.addSublayer(picture)
+            if let person { layer.addSublayer(person) }
             // Turning between the two landscape directions doesn't change the size, so layout alone misses it.
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             NotificationCenter.default.addObserver(self, selector: #selector(turned),
@@ -458,6 +483,9 @@ private struct LiveView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             picture.frame = bounds
+            person?.frame = bounds
+            let scale = min(2, traitCollection.displayScale)
+            person?.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
             CATransaction.commit()
             onLayout?()
         }

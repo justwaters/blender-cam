@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the add-on and runs both tests in each Blender given (default: the installed one).
+# Builds the add-on and runs the tests in each Blender given (default: the installed one).
 #   tests/run.sh [path/to/blender ...]
 cd "$(dirname "$0")/.." && mkdir -p dist
 [ $# -eq 0 ] && set -- /Applications/Blender.app/Contents/MacOS/Blender
@@ -8,7 +8,7 @@ export BCAM_ZIP="$PWD/$(ls -t dist/*.zip | head -1)"
 status=0
 for blender in "$@"; do
   pids=()
-  for test in test_addon test_takes; do
+  for test in test_addon test_takes test_person; do
     ( out=$(BLENDER_USER_RESOURCES=$(mktemp -d) "$blender" --factory-startup --python tests/$test.py 2>&1)
       code=$?; echo "== $test"; echo "$out" | grep -v sandbox_extension | tail -${LINES_SHOWN:-12}; exit $code ) & pids+=($!)
   done
