@@ -34,6 +34,18 @@ def main():
             want = cam.to_3x3() @ Vector((0, 0, -FOOT * units))
             assert (step - want).length < 1e-3, (step, want)
 
+    # Live frames use cheaper settings, but the scene has to keep its own.
+    scene = bpy.context.scene
+    for samples in (16, 2, 0):
+        scene.eevee.taa_samples, scene.render.use_motion_blur = samples, True
+        try:
+            with session_mod.fast_preview(scene):
+                assert 1 <= scene.eevee.taa_samples <= 4 and not scene.render.use_motion_blur
+                raise KeyError
+        except KeyError: pass
+        assert scene.eevee.taa_samples == samples and scene.render.use_motion_blur
+    scene.eevee.taa_samples = 16
+
     session = session_mod.start(0)
     pkg.make_qr(session.pair_url)
     assert Device(P, session, "wrong").reply == {"t": "denied", "reason": "token"}
@@ -90,6 +102,7 @@ def main():
             moved = bpy.context.scene.camera.matrix_world.translation - start.translation
             assert (moved - forward * FOOT).length < 1e-3, (moved, forward * FOOT)
             assert results["fps"] > 10
+            assert scene.eevee.taa_samples == 16 and scene.render.use_motion_blur, "live view changed the scene"
             image = bpy.data.images.load(str(OUT / "frame.jpg"))
             assert max(image.pixels) - min(image.pixels[0:4000]) > 0.2, "live view is blank"
             space = next(a for a in bpy.context.window_manager.windows[0].screen.areas if a.type == "VIEW_3D").spaces.active

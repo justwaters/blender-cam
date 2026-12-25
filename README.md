@@ -10,7 +10,7 @@ Use an iPhone or iPad as a tracked virtual camera in Blender. Walk 1 ft and the 
 
 Download `blendercam-<version>.zip` from the [latest release](https://github.com/justwaters/blender-cam/releases/latest).
 In Blender, open Preferences > Get Extensions, choose Install from Disk in the top-right menu, and pick the zip.
-Use the same version of the app and the add-on.
+The 0.4 add-on works with the 0.3 and 0.4 app.
 
 To build it yourself, create a `dist` folder and run:
 
@@ -59,6 +59,9 @@ the range.
 
 The live view uses the viewport's shading. Cycles can't be streamed, so use Solid or Material
 Preview, or Rendered with EEVEE.
+
+To keep up in heavy scenes, live frames use at most 4 EEVEE samples and no motion blur. Your scene's own
+settings, and your renders, don't change. If it's still slow, Solid is the fastest.
 
 The pairing code gives control of the scene camera, so don't share it. Unpair All Devices replaces it.
 Every message is

@@ -6,6 +6,7 @@ import secrets
 import socket
 import time
 import traceback
+from contextlib import contextmanager
 from urllib.parse import urlencode
 
 import bpy
@@ -18,6 +19,7 @@ from .server import Server, lan_addresses
 
 PORT = 47800
 TICK = 1 / 120
+LIVE_SAMPLES = 4  # EEVEE viewport samples per live frame.
 QUALITY = {"low": (640, 60), "medium": (960, 70), "high": (1280, 80)}
 
 
@@ -57,6 +59,28 @@ def can_stream(space, scene):
 
 def streams_rendered(scene):
     return scene.render.engine.startswith(("BLENDER_EEVEE", "BLENDER_WORKBENCH"))
+
+
+@contextmanager
+def fast_preview(scene):
+    """Cheap settings for one live frame. The scene keeps its own, so saving and rendering aren't affected.
+
+    EEVEE spends all its viewport samples on every new camera position, and motion blur smears a
+    handheld view."""
+    render, eevee = scene.render, scene.eevee
+    samples, blur = eevee.taa_samples, render.use_motion_blur
+    cheap = min(samples or LIVE_SAMPLES, LIVE_SAMPLES)  # 0 means no limit.
+    try:
+        if samples != cheap:
+            eevee.taa_samples = cheap
+        if blur:
+            render.use_motion_blur = False
+        yield
+    finally:
+        if samples != cheap:
+            eevee.taa_samples = samples
+        if blur:
+            render.use_motion_blur = True
 
 
 def is_playing():
@@ -142,6 +166,7 @@ class Session:
         self.next_library = 0.0
         self.recording = None  # {"take", "optics", "after"}, plus the header once the first pose arrives
         self.quality = "medium"
+        self.pending = None  # A frame that was drawn but not read back yet.
         self.frame_id = 0
         self.pose_time = 0.0
         self.state = None
@@ -489,7 +514,11 @@ class Session:
             problem = "Cycles can't be streamed. Switch the Blender viewport to Material Preview"
         self._send_state(problem, scene)
         now = time.perf_counter()
-        if problem or now < self.next_frame or not self.server.can_send_frame():
+        if now < self.next_frame:
+            return
+        if self.pending:
+            self._collect(client)
+        if problem or not self.server.can_send_frame():
             return
 
         window, space, region = viewport
@@ -498,29 +527,38 @@ class Session:
         width, height = frame_size(scene, long_edge)
         if self.offscreen is None or (self.offscreen.width, self.offscreen.height) != (width, height):
             self.offscreen = gpu.types.GPUOffScreen(width, height)
-        view_layer.update()
-        depsgraph = view_layer.depsgraph
-        view = camera.matrix_world.normalized().inverted()
-        projection = camera.calc_matrix_camera(depsgraph, x=width, y=height)
         overlays = space.overlay.show_overlays
         if overlays:
             space.overlay.show_overlays = False
         try:
-            self.offscreen.draw_view3d(scene, view_layer, space, region, view, projection,
-                                       do_color_management=True)
+            with fast_preview(scene):
+                view_layer.update()
+                view = camera.matrix_world.normalized().inverted()
+                projection = camera.calc_matrix_camera(view_layer.depsgraph, x=width, y=height)
+                self.offscreen.draw_view3d(scene, view_layer, space, region, view, projection,
+                                           do_color_management=True)
         finally:
             if overlays:
                 space.overlay.show_overlays = True
+        self.pending = (self.pose_time, jpeg_quality)
+        # Collecting a Solid frame on a later tick lets the GPU work while Blender draws its own
+        # window, for about 60% more frames. EEVEE frames would only arrive later.
+        if space.shading.type != "SOLID":
+            self._collect(client)
+        spent = time.perf_counter() - now
+        # Leave Blender time to draw its own window and react to input.
+        self.next_frame = now + spent + max(0.008, spent / 4)
+
+    def _collect(self, client):
+        (stamp, jpeg_quality), self.pending = self.pending, None
+        width, height = self.offscreen.width, self.offscreen.height
         with self.offscreen.bind():
             buffer = gpu.state.active_framebuffer_get().read_color(
                 0, 0, width, height, 4, 0, "UBYTE")
         buffer.dimensions = width * height * 4
         pixels = np.array(buffer, dtype=np.uint8).reshape(height, width, 4)
         self.frame_id = (self.frame_id + 1) & 0xFFFFFFFF
-        self.server.send_frame(client, pixels, jpeg_quality, self.frame_id, self.pose_time)
-        # Leave Blender at least as much time as the capture took, so its UI stays usable.
-        spent = time.perf_counter() - now
-        self.next_frame = now + max(1 / 60, spent * 2)
+        self.server.send_frame(client, pixels, jpeg_quality, self.frame_id, stamp)
 
 
 def redraw_panels():
