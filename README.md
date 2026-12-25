@@ -28,6 +28,9 @@ Choose your device and run.
 2. Scan the code with the app. Both devices must be on the same network.
 3. Move.
 
+The version that's running shows at the top of the panel in the BlenderCam tab. After updating the
+add-on, restart Blender and check it there.
+
 **Controls**
 
 - **Shutter:** records a take. The timeline runs from the scene start, or from the current frame if you

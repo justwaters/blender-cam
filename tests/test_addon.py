@@ -19,6 +19,8 @@ def main():
     bpy.ops.extensions.package_install_files(filepath=zip_path, repo="user_default", enable_on_install=True)
     pkg = importlib.import_module("bl_ext.user_default.blendercam")
     session_mod, P, motion = pkg.session, pkg.protocol, pkg.motion
+    # The panel shows the version that was built.
+    assert f"-{pkg.VERSION}.zip" in zip_path, (pkg.VERSION, zip_path)
     session_mod.PORT = 0
     P.MAX_INBOUND = 4 << 20  # This test reads video with the same helper.
 

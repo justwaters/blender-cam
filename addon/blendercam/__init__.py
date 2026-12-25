@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import tomllib
+from pathlib import Path
+
 import bpy
 import bpy.utils.previews
 import numpy as np
@@ -7,6 +10,9 @@ from . import session, takes
 from .qrcodegen import QrCode
 
 previews = None
+
+# Read once, so after an update this stays the version that's running until Blender restarts.
+VERSION = tomllib.loads(Path(__file__).with_name("blender_manifest.toml").read_text(encoding="utf-8"))["version"]
 
 
 def make_qr(text):
@@ -104,6 +110,9 @@ class BLENDERCAM_PT_panel(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "BlenderCam"
+
+    def draw_header_preset(self, context):
+        self.layout.label(text=f"v{VERSION}")
 
     def draw(self, context):
         layout = self.layout
