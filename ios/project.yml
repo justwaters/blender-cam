@@ -1,0 +1,49 @@
+name: BlenderCam
+options:
+  bundleIdPrefix: com.justwaters
+  deploymentTarget: { iOS: "18.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ZM89DBVX2V
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: 0.2.0
+    CURRENT_PROJECT_VERSION: 2
+targets:
+  BlenderCam:
+    type: application
+    platform: iOS
+    sources: [BlenderCam]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.justwaters.blendercam
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: build/Info.plist
+      properties:
+        CFBundleDisplayName: BlendrCam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        ITSAppUsesNonExemptEncryption: false
+        UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }
+        NSCameraUsageDescription: The camera tracks how you move and scans the pairing code. No video leaves your device.
+        NSMicrophoneUsageDescription: Records sound with your takes and sends it to Blender on your computer.
+        NSLocalNetworkUsageDescription: BlendrCam connects to Blender on your computer.
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.justwaters.blendercam
+            CFBundleURLSchemes: [blendercam]
+  BlenderCamTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies: [{ target: BlenderCam }]
+    settings: { base: { GENERATE_INFOPLIST_FILE: YES } }
+schemes:
+  BlenderCam:
+    build: { targets: { BlenderCam: all, BlenderCamTests: [test] } }
+    test: { targets: [BlenderCamTests] }
