@@ -7,17 +7,11 @@ from pathlib import Path
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).parent))
+from client import Device
+
 OUT = Path(os.environ.get("BCAM_OUT", "/tmp"))
 FOOT = 0.3048
-
-
-def connect(P, session, token=None):
-    s = socket.create_connection(("127.0.0.1", session.server.port), 5)
-    hello = json.loads(P.recv_message(s)[1])
-    s.sendall(P.pack_json({"t": "auth", "v": P.VERSION, "nonce": "abc", "device": "Test",
-                           "mac": P.mac(token or session.server.token, "client", hello["nonce"], "abc")}))
-    return s, json.loads(P.recv_message(s)[1]), hello["nonce"]
 
 
 def main():
@@ -42,10 +36,16 @@ def main():
 
     session = session_mod.start(0)
     pkg.make_qr(session.pair_url)
-    _, reply, _ = connect(P, session, "wrong")
-    assert reply == {"t": "denied", "reason": "token"}, reply
-    s, reply, nonce = connect(P, session)
-    assert reply["mac"] == P.mac(session.server.token, "server", "abc", nonce)
+    assert Device(P, session, "wrong").reply == {"t": "denied", "reason": "token"}
+    # A paired connection has to end as soon as a message was tampered with.
+    forged = Device(P, session)
+    message = bytearray(forged.outgoing.pack_json({"t": "take-delete"})); message[8] ^= 1
+    forged.sock.sendall(message); forged.sock.settimeout(3)
+    try:
+        while forged.sock.recv(65536): pass
+    except ConnectionError: pass
+    device = Device(P, session); s = device.sock
+    assert device.reply["mac"] == P.mac(session.server.token, "server", "abc", device.nonce)
 
     start = bpy.context.scene.camera.matrix_world.copy()
     forward = start.to_3x3() @ Vector((0, 0, -1)); forward.z = 0; forward.normalize()
@@ -55,24 +55,26 @@ def main():
     def client():
         try:
             sizes, frames, begun = set(), 0, time.time()
-            s.settimeout(5)
+            acks = []
             def poses():
                 t0 = time.time()
                 while time.time() - t0 < 4:
                     k = min(1, (time.time() - t0) / 2)
-                    try: s.sendall(P.pack(P.POSE, P.POSE_FMT.pack(time.time(), 0, 0, -FOOT * k, *tilt, 0, 0)))
+                    try:
+                        while acks: acks.pop(); device.send(P.ACK)
+                        device.send(P.POSE, P.POSE_FMT.pack(time.time(), 0, 0, -FOOT * k, *tilt, 0, 0, 0, 0))
                     except OSError: return
                     time.sleep(1 / 60)
             threading.Thread(target=poses, daemon=True).start()
             delays = []
             while time.time() - begun < 3.8:
-                kind, data = P.recv_message(s)
+                kind, data = device.recv()
                 if kind == P.VIDEO:
                     _, stamp = P.VIDEO_HEADER.unpack_from(data)
                     if stamp: delays.append(time.time() - stamp)
                     frames += 1; last = data[P.VIDEO_HEADER.size:]
-                    s.sendall(P.pack(P.ACK))
-                elif kind == P.JSON: results["state"] = json.loads(data)
+                    acks.append(1)
+                elif kind == P.JSON and json.loads(data)["t"] == "state": results["state"] = json.loads(data)
             (OUT / "frame.jpg").write_bytes(last)
             results.update(fps=frames / 3.8, delay_ms=1000 * sorted(delays)[len(delays) // 2])
         except Exception: results["error"] = traceback.format_exc()

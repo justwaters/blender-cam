@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Main-thread side: applies poses to the scene camera and captures the live view."""
+import json
 import os
 import secrets
 import socket
@@ -10,7 +11,7 @@ from urllib.parse import urlencode
 import bpy
 import gpu
 import numpy as np
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 from . import motion, protocol as P, takes
 from .server import Server, lan_addresses
@@ -51,8 +52,52 @@ def frame_size(scene, long_edge):
 
 def can_stream(space, scene):
     """Cycles draws offscreen as black, and swapping shading per frame makes it restart each time."""
-    return space.shading.type != "RENDERED" or scene.render.engine.startswith(
-        ("BLENDER_EEVEE", "BLENDER_WORKBENCH"))
+    return space.shading.type != "RENDERED" or streams_rendered(scene)
+
+
+def streams_rendered(scene):
+    return scene.render.engine.startswith(("BLENDER_EEVEE", "BLENDER_WORKBENCH"))
+
+
+def is_playing():
+    return any(w.screen.is_animation_playing for w in bpy.context.window_manager.windows)
+
+
+def set_optics(data, optics, units):
+    lens, focus, fstop = optics
+    if lens and abs(data.lens - lens) > 1e-4:
+        data.lens = max(1, min(5000, lens))
+    if focus and abs(data.dof.focus_distance - focus * units) > 1e-5:
+        data.dof.focus_distance = focus * units
+    if fstop and abs(data.dof.aperture_fstop - fstop) > 1e-4:
+        data.dof.aperture_fstop = max(0.1, min(128, fstop))
+
+
+def focus_distance(scene, camera, x, y):
+    """Distance along the view to what's at a point of the picture. x and y run 0-1 from the top left."""
+    top_right, _, bottom_left, top_left = camera.data.view_frame(scene=scene)
+    point = top_left + (top_right - top_left) * x + (bottom_left - top_left) * y
+    matrix = camera.matrix_world.normalized()
+    if camera.data.type == "ORTHO":
+        origin, direction = matrix @ Vector((point.x, point.y, 0)), matrix.to_3x3() @ Vector((0, 0, -1))
+    else:
+        origin, direction = matrix.translation, matrix.to_3x3() @ point
+    direction.normalize()
+    layer = bpy.context.window_manager.windows[0].view_layer
+    hit, location, *_ = scene.ray_cast(layer.depsgraph, origin + direction * camera.data.clip_start, direction)
+    return -(matrix.inverted() @ location).z if hit else None
+
+
+def load_spots(scene):
+    """Kept in the scene, so they're saved with the .blend."""
+    try:
+        return json.loads(scene.get("blendercam_spots", "[]"))
+    except ValueError:
+        return []
+
+
+def save_spots(scene, spots):
+    scene["blendercam_spots"] = json.dumps(spots)
 
 
 def find_viewport():
@@ -81,7 +126,8 @@ class Session:
         self.follow = True
         self.client = None
         self.camera_name = None
-        self.start_matrix = None
+        self.start_matrices = {}  # Where each camera was when the device first took it over
+        self.playing = None
         self._reset(None)
         bpy.app.timers.register(self.tick, persistent=True)
 
@@ -91,7 +137,10 @@ class Session:
                 self.client.uploads.popleft().discard()
         self.client = client
         self.aligner = motion.Aligner()
-        self.recording = None  # {"take", "lens", "after"}, plus the header once the first pose arrives
+        self.jump = None  # Move the camera here at the next pose
+        self.library = None
+        self.next_library = 0.0
+        self.recording = None  # {"take", "optics", "after"}, plus the header once the first pose arrives
         self.quality = "medium"
         self.frame_id = 0
         self.pose_time = 0.0
@@ -106,6 +155,8 @@ class Session:
 
     def stop(self):
         self.running = False
+        if self.playing:
+            self._stop_playback()
         if bpy.app.timers.is_registered(self.tick):
             bpy.app.timers.unregister(self.tick)
         self.server.stop()
@@ -127,9 +178,11 @@ class Session:
                 self._send_state("Blender is rendering")
                 return 0.1
             self._handle_events(client)
+            self._watch_playback()
             self._apply_poses(client)
             if client.uploads and not self.recording:
                 self._save_take(client, client.uploads.popleft())
+            self._send_library(client)
             self._stream(client)
         except Exception:
             traceback.print_exc()
@@ -149,6 +202,148 @@ class Session:
                 if header:
                     bpy.context.scene.frame_set(header["frame"])
                 redraw_panels()
+            elif self.recording is None or event.get("t") == "focus":
+                try:
+                    self._command(client, event)
+                except ValueError as error:
+                    self.notify(client, str(error))
+                self.next_library = 0
+
+    def notify(self, client, text):
+        self.server.send_json(client, {"t": "notice", "text": text})
+
+    def _command(self, client, event):
+        """Other requests from the app. During a take only focus is allowed, since the rest would spoil it."""
+        scene, kind = bpy.context.scene, event.get("t")
+        camera = scene.camera
+        if kind == "camera":
+            chosen = scene.objects.get(str(event.get("name")))
+            if chosen is None or chosen.type != "CAMERA":
+                raise ValueError("That camera is gone")
+            self._stop_playback()
+            scene.camera = chosen
+        elif kind == "shading" and event.get("value") in ("SOLID", "MATERIAL", "RENDERED"):
+            viewport = find_viewport()
+            if viewport is None:
+                raise ValueError("Open a 3D viewport in Blender")
+            if event["value"] == "RENDERED" and not streams_rendered(scene):
+                raise ValueError("Cycles can't be shown live. Material Preview is the closest look")
+            viewport[1].shading.type = event["value"]
+        elif kind.startswith("take-"):
+            action = takes.find(event.get("take"))
+            if action is None:
+                raise ValueError("That take is no longer in this file")
+            self._take_command(kind, action, event)
+        elif camera is None or camera.type != "CAMERA":
+            raise ValueError("The scene has no active camera")
+        elif kind == "focus":
+            distance = focus_distance(scene, camera, float(event["x"]), float(event["y"]))
+            if distance is None:
+                raise ValueError("Nothing there to focus on")
+            units = 1 / scene.unit_settings.scale_length
+            dof = camera.data.dof
+            reply = {"t": "focus", "to": distance / units,
+                     "from": dof.focus_distance / units if dof.use_dof and not dof.focus_object else 0}
+            dof.focus_object = None
+            dof.use_dof = True
+            self.server.send_json(client, reply)  # The app moves the focus, so a pull gets recorded.
+        elif kind == "dof":
+            camera.data.dof.use_dof = bool(event.get("on"))
+        elif kind == "spot-save":
+            spots = load_spots(scene)
+            number = max((s["id"] for s in spots), default=0) + 1
+            spots.append({"id": number, "name": f"Spot {number}", "lens": camera.data.lens,
+                          "matrix": [v for row in camera.matrix_world.normalized() for v in row]})
+            save_spots(scene, spots)
+        elif kind == "spot-delete":
+            save_spots(scene, [s for s in load_spots(scene) if s["id"] != event.get("id")])
+        elif kind == "spot-go":
+            spot = next((s for s in load_spots(scene) if s["id"] == event.get("id")), None)
+            if spot is None:
+                raise ValueError("That spot is no longer in this file")
+            self._stop_playback()
+            self.follow = True
+            self.jump = Matrix([spot["matrix"][i:i + 4] for i in range(0, 16, 4)])
+            camera.data.lens = spot["lens"]
+
+    def _take_command(self, kind, action, event):
+        scene = bpy.context.scene
+        if kind == "take-stop":
+            self._stop_playback()
+        elif kind == "take-play":
+            self._stop_playback()
+            takes.activate(scene, action)
+            self._play(scene, action)
+        elif kind == "take-use":
+            self._stop_playback()
+            takes.activate(scene, action)
+            scene.frame_set(action["blendercam_start"])
+        elif kind == "take-star":
+            action["blendercam_star"] = bool(event.get("on"))
+        elif kind == "take-rename":
+            takes.rename(scene, action, event.get("name", ""))
+            self._push_undo("Rename Take")
+        elif kind == "take-delete":
+            self._stop_playback()
+            takes.delete(scene, action)
+            self._push_undo("Delete Take")
+        redraw_panels()
+
+    # Playing a take for the app. Blender plays the preview range, so the sound is in sync.
+
+    def _play(self, scene, action):
+        first, last = (int(round(v)) for v in action.frame_range)
+        self.playing = {"take": action[takes.KEY], "last": last, "frame": first, "scene": scene.name,
+                        "restore": (scene.use_preview_range, scene.frame_preview_start,
+                                    scene.frame_preview_end, scene.sync_mode)}
+        scene.use_preview_range = True
+        scene.frame_preview_start, scene.frame_preview_end = first, max(first + 1, last)
+        scene.sync_mode = "AUDIO_SYNC"
+        scene.frame_set(first)
+        with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+            bpy.ops.screen.animation_play()
+
+    def _watch_playback(self):
+        if self.playing:
+            frame = bpy.context.scene.frame_current
+            if not is_playing() or frame >= self.playing["last"] or frame < self.playing["frame"]:
+                self._stop_playback()
+            else:
+                self.playing["frame"] = frame
+
+    def _stop_playback(self):
+        for window in bpy.context.window_manager.windows:
+            if window.screen.is_animation_playing:
+                with bpy.context.temp_override(window=window):
+                    bpy.ops.screen.animation_cancel(restore_frame=False)
+        playing, self.playing = self.playing, None
+        scene = playing and bpy.data.scenes.get(playing["scene"])
+        if scene:
+            use, first, last, sync = playing["restore"]
+            scene.frame_preview_start, scene.frame_preview_end = first, last
+            scene.use_preview_range = use
+            scene.sync_mode = sync
+        self.next_library = 0
+
+    def _send_library(self, client):
+        """Things that change rarely, checked a few times a second."""
+        now = time.perf_counter()
+        if now < self.next_library:
+            return
+        self.next_library = now + 0.3
+        scene = bpy.context.scene
+        used = scene.camera and scene.camera.animation_data and scene.camera.animation_data.action
+        library = {
+            "t": "library",
+            "cameras": sorted(o.name for o in scene.objects if o.type == "CAMERA")[:50],
+            "spots": [{"id": s["id"], "name": s["name"]} for s in load_spots(scene)],
+            "playing": self.playing["take"] if self.playing else None,
+            "takes": [{"id": a[takes.KEY], "name": a.name, "seconds": round(a["blendercam_seconds"], 1),
+                       "star": bool(a.get("blendercam_star")), "used": a == used}
+                      for a in takes.all_takes()[:200]]}
+        if library != self.library:
+            self.library = library
+            self.server.send_json(client, library)
 
     # Recording. The app keeps the real copy of a take and sends it afterwards. While it runs,
     # this only moves the timeline along with the app's clock and notes how the two line up.
@@ -159,15 +354,15 @@ class Session:
             self.server.send_json(client, {"t": "record-failed", "take": event.get("take"),
                                            "reason": "The scene has no active camera"})
             return
-        for window in bpy.context.window_manager.windows:
-            if window.screen.is_animation_playing:
-                with bpy.context.temp_override(window=window):
-                    bpy.ops.screen.animation_cancel(restore_frame=False)
+        self._stop_playback()
         self.follow = True
-        lens = scene.camera.data.lens
+        data, units = scene.camera.data, 1 / scene.unit_settings.scale_length
+        dof = data.dof.use_dof
+        optics = [data.lens, data.dof.focus_distance / units if dof and not data.dof.focus_object else 0,
+                  data.dof.aperture_fstop if dof else 0]
         if event.get("from") != "current":
             scene.frame_set(scene.frame_start)
-        self.recording = {"take": event.get("take"), "lens": lens,
+        self.recording = {"take": event.get("take"), "optics": optics, "dof": dof,
                           "after": float(event.get("time", 0))}
         redraw_panels()
 
@@ -177,7 +372,8 @@ class Session:
             "time": stamp, "frame": scene.frame_current,
             "fps": scene.render.fps / scene.render.fps_base, "units": units,
             "offset": [v for row in self.aligner.offset for v in row],
-            "camera": scene.camera.name, "lens": self.recording["lens"]}
+            "camera": scene.camera.name, "dof": self.recording["dof"],
+            **dict(zip(takes.OPTICS, self.recording["optics"]))}
         self.recording["header"] = header
         self.server.send_json(client, {"t": "recording", "take": self.recording["take"], "header": header})
 
@@ -212,8 +408,7 @@ class Session:
         if self.recording:
             return False
         action = camera.animation_data and camera.animation_data.action
-        return not self.follow or bool(action and takes.KEY in action and any(
-            w.screen.is_animation_playing for w in bpy.context.window_manager.windows))
+        return not self.follow or bool(action and takes.KEY in action and is_playing())
 
     def _apply_poses(self, client):
         poses = []
@@ -225,23 +420,26 @@ class Session:
         units = 1 / bpy.context.scene.unit_settings.scale_length
         if camera.name != self.camera_name:
             self.camera_name = camera.name
-            self.start_matrix = camera.matrix_world.copy()
+            self.start_matrices.setdefault(camera.name, camera.matrix_world.copy())
             self.aligner.offset = None
         if self.reviewing(camera):
-            if any(values[9] & P.FLAG_REALIGN for values in poses):
+            if any(values[11] & P.FLAG_REALIGN for values in poses):
                 self.aligner.offset = None
             self.pose_time = poses[-1][0]
             return
-        result, lens = None, 0
+        result, changed = None, [0, 0, 0]
         for values in poses:
-            stamp, flags = values[0], values[9]
+            stamp, flags = values[0], values[11]
             pose = motion.pose_matrix(*values[1:8])
-            if flags & P.FLAG_RECENTER:
-                self.aligner.align(self.start_matrix, pose, units)
+            if self.jump:
+                self.aligner.align(self.jump, pose, units)
+                self.jump = None
+            elif flags & P.FLAG_RECENTER:
+                self.aligner.align(self.start_matrices[camera.name], pose, units)
             elif flags & P.FLAG_REALIGN or self.aligner.offset is None:
                 self.aligner.align(result or camera.matrix_world, pose, units)
             result = self.aligner.apply(pose, units)
-            lens = values[8] or lens
+            changed = [new or old for new, old in zip(values[8:11], changed)]
             self.pose_time = stamp
             # Poses queued from before the button was pressed aren't part of the take.
             if self.recording and "header" not in self.recording and stamp >= self.recording["after"]:
@@ -252,10 +450,10 @@ class Session:
             frame = header["frame"] + int((self.pose_time - header["time"]) * header["fps"])
             if frame != scene.frame_current:
                 scene.frame_set(frame)
-            # Changing frame replays an earlier take on this camera, so put the lens back too.
-            lens = self.recording["lens"] = lens or self.recording["lens"]
-        if lens and abs(camera.data.lens - lens) > 1e-4:
-            camera.data.lens = max(1, min(5000, lens))
+            # Changing frame replays an earlier take on this camera, so put the optics back too.
+            changed = [new or old for new, old in zip(changed, self.recording["optics"])]
+            self.recording["optics"] = changed
+        set_optics(camera.data, changed, units)
         location, rotation, _ = result.decompose()
         camera.matrix_world = Matrix.LocRotScale(
             location, rotation, camera.matrix_world.to_scale())
@@ -263,7 +461,15 @@ class Session:
     def _send_state(self, problem, scene=None):
         state = {"t": "state", "problem": problem}
         if scene and scene.camera:
-            state.update(camera=scene.camera.name, lens=round(scene.camera.data.lens, 2))
+            data = scene.camera.data
+            state.update(camera=scene.camera.name)
+            if scene.camera.type == "CAMERA":
+                state.update(lens=round(data.lens, 2), dof=data.dof.use_dof,
+                             fstop=round(data.dof.aperture_fstop, 2),
+                             focus=round(data.dof.focus_distance * scene.unit_settings.scale_length, 2))
+            viewport = find_viewport()
+            if viewport:
+                state.update(shading=viewport[1].shading.type)
         if state != self.state:
             self.state = state
             self.problem = problem

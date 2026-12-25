@@ -5,7 +5,7 @@ import hmac
 import json
 import struct
 
-VERSION = 2
+VERSION = 3
 
 JSON = 1   # both ways: UTF-8 object with a "t" key
 POSE = 2   # app -> Blender
@@ -14,13 +14,15 @@ ACK = 4    # app -> Blender
 CHUNK = 5  # app -> Blender: part of a take. Blender -> app, empty: ready for more
 
 HEADER = struct.Struct(">IB")          # length of (type + payload), type
-POSE_FMT = struct.Struct("<d8fB")      # time, x y z, qw qx qy qz, lens or 0, flags
+POSE_FMT = struct.Struct("<d10fB")     # time, x y z, qw qx qy qz, lens, focus, f-stop, flags
 VIDEO_HEADER = struct.Struct("<Id")    # frame id, time of the pose it shows
 
 FLAG_REALIGN = 1   # tracking restarted: carry on from where the camera is now
 FLAG_RECENTER = 2  # user asked to go back to the starting position
 
 MAX_INBOUND = 64 * 1024
+MAX_HANDSHAKE = 1024
+TAG_SIZE = 16
 
 
 def pack(kind, payload=b""):
@@ -41,9 +43,9 @@ def recv_exact(sock, count):
     return bytes(data)
 
 
-def recv_message(sock):
+def recv_message(sock, limit=None):
     length, kind = HEADER.unpack(recv_exact(sock, HEADER.size))
-    if not 1 <= length <= MAX_INBOUND:
+    if not 1 <= length <= (limit or MAX_INBOUND):
         raise ValueError("bad message length")
     return kind, recv_exact(sock, length - 1)
 
@@ -51,3 +53,30 @@ def recv_message(sock):
 def mac(token, role, first_nonce, second_nonce):
     message = f"{role}|{first_nonce}|{second_nonce}".encode()
     return hmac.new(token.encode(), message, hashlib.sha256).hexdigest()
+
+
+class Signer:
+    """Signs or checks one direction of a session. The counter makes a changed, dropped, repeated
+    or reordered message fail, so nobody on the network can alter a paired connection."""
+
+    def __init__(self, token, role, server_nonce, client_nonce):
+        self.key = bytes.fromhex(mac(token, role, server_nonce, client_nonce))
+        self.counter = 0
+
+    def _tag(self, kind, payload):
+        prefix = struct.pack(">QB", self.counter, kind)
+        self.counter += 1
+        return hmac.digest(self.key, prefix + payload, "sha256")[:TAG_SIZE]
+
+    def pack(self, kind, payload=b""):
+        return pack(kind, payload + self._tag(kind, payload))
+
+    def pack_json(self, obj):
+        return self.pack(JSON, json.dumps(obj, separators=(",", ":")).encode())
+
+    def recv(self, sock):
+        kind, data = recv_message(sock)
+        payload, tag = data[:-TAG_SIZE], data[-TAG_SIZE:]
+        if not hmac.compare_digest(self._tag(kind, payload), tag):
+            raise ValueError("bad signature")
+        return kind, payload

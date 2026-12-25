@@ -3,12 +3,17 @@ import SwiftUI
 /// Laid out like a camera: picture edge to edge, shutter under the right thumb, lenses along the bottom.
 struct ViewfinderView: View {
     @Environment(AppModel.self) private var model
+    enum Panel { case movement, focus }
     @State private var isWide = true
+    @State private var panel: Panel?
+    @State private var showsTakes = false
 
     var body: some View {
         ZStack {
             LiveView(model: model).ignoresSafeArea()
-            if let message { Banner(text: message) }
+            PictureOverlay()
+            if let message { Banner(text: message).allowsHitTesting(false) }
+            if case .countdown(let left) = model.recording { CountdownNumber(left: left) }
         }
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
@@ -16,20 +21,33 @@ struct ViewfinderView: View {
                 if let notice = model.notice { Banner(text: notice).transition(.opacity) }
             }
             .padding(.top, 10)
+            .allowsHitTesting(false)
             .animation(.default, value: model.notice)
         }
         .overlay(alignment: .topLeading) { Readout().padding(12) }
-        .overlay(alignment: isWide ? .leading : .bottomLeading) { tools.padding(12) }
+        .overlay(alignment: isWide ? .leading : .bottomLeading) { tools.padding(12).padding(.top, isWide ? 34 : 0) }
         .overlay(alignment: isWide ? .trailing : .bottom) { shutterRail.padding(12) }
-        .overlay(alignment: .bottom) { LensControl().padding(.bottom, isWide ? 10 : 110) }
+        .overlay(alignment: .bottom) { bottomControl.padding(.bottom, isWide ? 10 : 110).padding(.horizontal, isWide ? 90 : 70) }
         .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { isWide = $0 }
+        .sheet(isPresented: $showsTakes) { TakesView() }
         .persistentSystemOverlays(.hidden)
         .statusBarHidden()
         .sensoryFeedback(.selection, trigger: model.isLocked)
+        #if DEBUG
+        .task {  // `-showPanel movement|focus|takes`, for screenshots
+            switch UserDefaults.standard.string(forKey: "showPanel") {
+            case "movement": panel = .movement
+            case "focus": panel = .focus
+            case "takes": showsTakes = true
+            default: break
+            }
+        }
+        #endif
     }
 
     private var message: String? {
         if model.connectionLost { return "Connection lost. Still recording on this device." }
+        if model.isBlenderBusy { return "Blender is busy…" }
         if let problem = model.scene.problem { return problem }
         switch model.tracking {
         case .starting: return "Move the device slowly to start tracking"
@@ -38,13 +56,47 @@ struct ViewfinderView: View {
         }
     }
 
+    @ViewBuilder private var bottomControl: some View {
+        if let id = model.library.playing {
+            Button { model.stopPlaying() } label: {
+                Label("Stop \(model.library.takes.first { $0.id == id }?.name ?? "Take")", systemImage: "stop.fill")
+                    .font(.headline).padding(.horizontal, 18).frame(height: 46)
+                    .background(.black.opacity(0.65), in: .capsule)
+            }
+            .foregroundStyle(.white)
+        } else {
+            switch panel {
+            case .movement: MovementPanel()
+            case .focus: FocusPanel()
+            case nil: LensControl()
+            }
+        }
+    }
+
     private var tools: some View {
         @Bindable var model = model
-        return VStack(spacing: 14) {
+        return VStack(spacing: 12) {
             RoundToggle(isOn: $model.isLocked, on: "lock.fill", off: "lock.open", label: "Lock position")
-            RoundToggle(isOn: $model.recordsAudio, on: "mic.fill", off: "mic.slash", label: "Record sound")
-                .disabled(model.recording != .off)
+            panelButton(.movement, "Movement", isActive: model.movementScale != 1 || model.smoothing >= 0.01) { tint in
+                if model.movementScale == 1 {
+                    RoundIcon("figure.walk", tint: tint)
+                } else {
+                    RoundText(MovementPanel.format(model.movementScale), tint: tint)
+                }
+            }
+            panelButton(.focus, "Focus", isActive: model.scene.dof == true) { RoundIcon("camera.aperture", tint: $0) }
+            SpotsMenu().disabled(model.recording != .off)
         }
+    }
+
+    private func panelButton(_ target: Panel, _ label: String, isActive: Bool,
+                             @ViewBuilder icon: (Color) -> some View) -> some View {
+        Button { withAnimation(.snappy(duration: 0.2)) { panel = panel == target ? nil : target } } label: {
+            icon(isActive ? .yellow : .white)
+                .overlay { Circle().strokeBorder(.yellow, lineWidth: panel == target ? 1.5 : 0) }
+        }
+        .accessibilityLabel(label)
+        .accessibilityValue(target == .movement ? MovementPanel.format(model.movementScale) : isActive ? "On" : "Off")
     }
 
     private var shutterRail: some View {
@@ -52,8 +104,8 @@ struct ViewfinderView: View {
         return layout {
             SettingsMenu()
             ShutterButton()
-            Button { model.recenter() } label: { RoundIcon("arrow.counterclockwise") }
-                .accessibilityLabel("Return to starting position")
+            Button { showsTakes = true } label: { RoundIcon("film.stack") }
+                .accessibilityLabel("Takes")
                 .disabled(model.recording != .off)
         }
     }
@@ -81,8 +133,16 @@ private struct ShutterButton: View {
         .buttonStyle(ShutterStyle())
         .animation(.spring(duration: 0.3), value: isOn)
         .sensoryFeedback(.impact(weight: .medium), trigger: isOn)
-        .disabled(!model.hasPicture)
-        .accessibilityLabel(isOn ? "Stop recording" : "Record")
+        .disabled(!model.hasPicture || model.library.playing != nil)
+        .accessibilityLabel(label)
+    }
+
+    private var label: String {
+        switch model.recording {
+        case .off: "Record"
+        case .countdown: "Cancel countdown"
+        case .starting, .on: "Stop recording"
+        }
     }
 
     private struct ShutterStyle: ButtonStyle {
@@ -98,19 +158,69 @@ private struct SettingsMenu: View {
     var body: some View {
         @Bindable var model = model
         Menu {
-            Picker("Start recording at", selection: $model.startsAtCurrentFrame) {
-                Text("Scene start").tag(false)
-                Text("Current frame").tag(true)
+            Section("Recording") {
+                Toggle("Record Sound", systemImage: "mic", isOn: $model.recordsAudio)
+                Picker("Countdown", systemImage: "timer", selection: $model.countdown) {
+                    Text("Off").tag(0)
+                    ForEach([3, 5, 10], id: \.self) { Text("\($0) seconds").tag($0) }
+                }
+                .pickerStyle(.menu)
+                Picker("Start At", systemImage: "backward.end", selection: $model.startsAtCurrentFrame) {
+                    Text("Scene start").tag(false)
+                    Text("Current frame").tag(true)
+                }
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.menu)
-            Picker("Picture", selection: $model.quality) {
-                ForEach(StreamQuality.allCases) { Text($0.label).tag($0) }
+            Section("Picture") {
+                Menu("Guides", systemImage: "grid") {
+                    Toggle("Grid", isOn: $model.guides.thirds)
+                    Toggle("Level", isOn: $model.guides.level)
+                    Toggle("Safe Areas", isOn: $model.guides.safeAreas)
+                    Picker("Frame", selection: $model.guides.mask) {
+                        ForEach(Guides.Mask.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                }
+                Picker("Shading", systemImage: "circle.lefthalf.filled",
+                       selection: Binding { model.scene.shading ?? "SOLID" } set: { model.setShading($0) }) {
+                    Text("Solid").tag("SOLID")
+                    Text("Material Preview").tag("MATERIAL")
+                    Text("Rendered").tag("RENDERED")
+                }
+                .pickerStyle(.menu)
+                Picker("Quality", systemImage: "sparkles.tv", selection: $model.quality) {
+                    ForEach(StreamQuality.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.menu)
             Button("Unpair", systemImage: "xmark.circle", role: .destructive) { model.forget() }
         } label: { RoundIcon("gearshape.fill") }
             .accessibilityLabel("Settings")
             .disabled(model.recording != .off)
+    }
+}
+
+private struct SpotsMenu: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Menu {
+            Button("Return to Start", systemImage: "arrow.counterclockwise") { model.recenter() }
+            Button("Save This Spot", systemImage: "plus") { model.saveSpot() }
+            if !model.library.spots.isEmpty {
+                Section("Go To") {
+                    ForEach(model.library.spots) { spot in
+                        Button(spot.name, systemImage: "mappin") { model.go(to: spot) }
+                    }
+                }
+                Menu("Delete Spot", systemImage: "trash") {
+                    ForEach(model.library.spots) { spot in
+                        Button(spot.name, role: .destructive) { model.delete(spot) }
+                    }
+                }
+            }
+        } label: { RoundIcon("mappin.and.ellipse") }
+            .accessibilityLabel("Camera spots")
     }
 }
 
@@ -235,9 +345,19 @@ private struct Readout: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Circle().fill(model.connectionLost ? .orange : .green).frame(width: 6, height: 6)
-                Text(model.scene.camera ?? "No camera")
+            if model.library.cameras.count > 1, model.recording == .off {
+                Menu {
+                    Picker("Camera", selection: Binding { model.scene.camera ?? "" } set: { model.useCamera($0) }) {
+                        ForEach(model.library.cameras, id: \.self) { Text($0).tag($0) }
+                    }
+                } label: {
+                    HStack(spacing: 6) { name; Image(systemName: "chevron.down").imageScale(.small) }
+                        .foregroundStyle(.white).padding(.vertical, 6).contentShape(.rect)
+                }
+                .padding(.vertical, -6)
+                .accessibilityLabel("Camera, \(model.scene.camera ?? "none")")
+            } else {
+                name
             }
             Text("\(model.frameRate) fps  \(model.delay) ms").foregroundStyle(.white.opacity(0.7))
                 .accessibilityLabel("\(model.frameRate) frames per second, \(model.delay) milliseconds delay")
@@ -247,6 +367,27 @@ private struct Readout: View {
         }
         .font(.caption.monospacedDigit())
         .shadow(color: .black, radius: 2)
+    }
+
+    private var name: some View {
+        HStack(spacing: 6) {
+            Circle().fill(model.connectionLost ? .orange : .green).frame(width: 6, height: 6)
+            Text(model.scene.camera ?? "No camera")
+        }
+    }
+}
+
+private struct CountdownNumber: View {
+    let left: Int
+    var body: some View {
+        Text("\(left)")
+            .font(.system(size: 150, weight: .light, design: .rounded))
+            .contentTransition(.numericText(countsDown: true))
+            .animation(.snappy, value: left)
+            .shadow(color: .black.opacity(0.6), radius: 8)
+            .sensoryFeedback(.impact, trigger: left)
+            .allowsHitTesting(false)
+            .accessibilityLabel("Recording in \(left)")
     }
 }
 
@@ -284,6 +425,20 @@ private struct RoundIcon: View {
         Image(systemName: name)
             .font(.system(size: 18, weight: .medium)).foregroundStyle(tint)
             .contentTransition(.symbolEffect(.replace))
+            .frame(width: 44, height: 44)
+            .background(Color(white: 0.17).opacity(0.8), in: .circle)
+    }
+}
+
+private struct RoundText: View {
+    let text: String
+    let tint: Color
+    init(_ text: String, tint: Color) { self.text = text; self.tint = tint }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit()).foregroundStyle(tint)
+            .minimumScaleFactor(0.6).lineLimit(1).padding(4)
             .frame(width: 44, height: 44)
             .background(Color(white: 0.17).opacity(0.8), in: .circle)
     }

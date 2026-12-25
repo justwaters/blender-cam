@@ -9,7 +9,9 @@ struct StoredTake: Sendable, Equatable {
     let id: String
     let folder: URL
 
-    var motionFile: URL { folder.appending(path: "motion.bin") }
+    var motionFile: URL { folder.appending(path: "motion-\(Pose.size).bin") }
+    /// Written by version 0.2, which recorded less with each pose.
+    var oldMotionFile: URL { folder.appending(path: "motion.bin") }
     var audioFile: URL { folder.appending(path: "audio.pcm") }
     var headerFile: URL { folder.appending(path: "header.json") }
     var audioInfoFile: URL { folder.appending(path: "audio.json") }

@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -17,7 +18,7 @@ from . import protocol as P
 from .takes import Upload
 
 HANDSHAKE_TIMEOUT = 5
-IDLE_TIMEOUT = 10
+IDLE_TIMEOUT = 25
 MAX_PENDING_HANDSHAKES = 8
 MAX_FRAMES_IN_FLIGHT = 2
 MAX_MOTION_BYTES = 64 << 20
@@ -48,8 +49,10 @@ def lan_addresses():
 
 
 class Client:
-    def __init__(self, sock, device):
+    def __init__(self, sock, device, incoming, outgoing):
         self.sock = sock
+        self.incoming = incoming
+        self.outgoing = outgoing
         self.device = device
         self.poses = collections.deque(maxlen=240)
         self.events = collections.deque(maxlen=64)
@@ -80,6 +83,9 @@ class Receiver:
             raise ValueError("take too large")
         if not isinstance(message["header"], dict):
             raise ValueError("bad take header")
+        # The id ends up in file names.
+        if not re.fullmatch(r"[0-9a-f-]{8,64}", str(message["take"])):
+            raise ValueError("bad take id")
         values = (str(message["take"]), message["header"], float(message.get("audioStart", 0)),
                   int(message.get("rate", 0)))
         paths = []
@@ -88,7 +94,8 @@ class Receiver:
             fd, path = tempfile.mkstemp(prefix="blendercam_", suffix=suffix)
             paths.append(path)
             self.files.append(os.fdopen(fd, "wb"))
-        self.upload = Upload(values[0], values[1], *paths, values[2], values[3])
+        self.upload = Upload(values[0], values[1], *paths, values[2], values[3],
+                             int(message.get("stride", 0)))
 
     @property
     def done(self):
@@ -162,7 +169,7 @@ class Server:
         client.outbox.put(("frame", pixels, quality, frame_id, pose_time))
 
     def send_json(self, client, obj):
-        client.outbox.put(("raw", P.pack_json(obj)))
+        client.outbox.put(("json", obj))
 
     # Threads
 
@@ -183,7 +190,14 @@ class Server:
             try:
                 sock.settimeout(HANDSHAKE_TIMEOUT)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                client = self._handshake(sock)
+                # A socket timeout restarts with every byte, so also limit the whole handshake.
+                deadline = threading.Timer(HANDSHAKE_TIMEOUT, hang_up, (sock,))
+                deadline.daemon = True
+                deadline.start()
+                try:
+                    client = self._handshake(sock)
+                finally:
+                    deadline.cancel()
             finally:
                 self._handshakes.release()
             if client is None:
@@ -214,7 +228,7 @@ class Server:
         """Both ends prove they know the QR token without sending it."""
         nonce = secrets.token_hex(16)
         sock.sendall(P.pack_json({"t": "hello", "v": P.VERSION, "nonce": nonce}))
-        kind, payload = P.recv_message(sock)
+        kind, payload = P.recv_message(sock, P.MAX_HANDSHAKE)
         if kind != P.JSON:
             return None
         auth = json.loads(payload)
@@ -229,11 +243,13 @@ class Server:
         sock.sendall(P.pack_json({
             "t": "welcome", "name": self.name,
             "mac": P.mac(self.token, "server", theirs, nonce)}))
-        return Client(sock, str(auth.get("device", "Device"))[:64])
+        return Client(sock, str(auth.get("device", "Device"))[:64],
+                      P.Signer(self.token, "app-messages", nonce, theirs),
+                      P.Signer(self.token, "blender-messages", nonce, theirs))
 
     def _read(self, client):
         while client.alive:
-            kind, payload = P.recv_message(client.sock)
+            kind, payload = client.incoming.recv(client.sock)
             if kind == P.POSE and len(payload) == P.POSE_FMT.size:
                 values = P.POSE_FMT.unpack(payload)
                 if np.isfinite(values).all():
@@ -244,7 +260,7 @@ class Server:
             elif kind == P.CHUNK and client.receiving:
                 client.receiving.write(payload)
                 self._finish_upload(client)
-                client.outbox.put(("raw", P.pack(P.CHUNK)))
+                client.outbox.put(("chunk",))
             elif kind == P.JSON:
                 message = json.loads(payload)
                 if message.get("t") == "ping":
@@ -272,18 +288,28 @@ class Server:
                 item = client.outbox.get()
                 if item is None:
                     return
-                if item[0] == "raw":
-                    client.sock.sendall(item[1])
+                if item[0] == "json":
+                    client.sock.sendall(client.outgoing.pack_json(item[1]))
+                    continue
+                if item[0] == "chunk":
+                    client.sock.sendall(client.outgoing.pack(P.CHUNK))
                     continue
                 _, pixels, quality, frame_id, pose_time = item
                 jpeg = encode_jpeg(pixels, quality, path)
                 header = P.VIDEO_HEADER.pack(frame_id, pose_time)
-                client.sock.sendall(P.pack(P.VIDEO, header + jpeg))
+                client.sock.sendall(client.outgoing.pack(P.VIDEO, header + jpeg))
         except OSError:
             pass
         finally:
             client.close()
             shutil.rmtree(folder, ignore_errors=True)
+
+
+def hang_up(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def encode_jpeg(pixels, quality, path):

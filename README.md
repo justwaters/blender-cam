@@ -2,8 +2,7 @@
 
 Use an iPhone or iPad as a tracked virtual camera in Blender. Walk 1 ft and the camera moves 1 ft.
 
-**Status:** early. Tracking, live view, recording with sound, position lock and focal length work.
-Movement scale, smoothing, tap to focus, framing guides, countdown and the take browser are planned.
+**Status:** early. Recording real video alongside the camera move is planned.
 
 ## Install
 
@@ -14,7 +13,7 @@ Movement scale, smoothing, tap to focus, framing guides, countdown and the take 
 Create `dist` first if it doesn't exist. In Blender, open Preferences > Get Extensions, choose
 Install from Disk in the top-right menu, and pick the zip.
 
-**App (iOS or iPadOS 18 or newer)**, with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+**App (iOS or iPadOS 17 or newer)**, with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
 
     cd ios && xcodegen && open BlenderCam.xcodeproj
 
@@ -24,7 +23,7 @@ Choose your device and run.
 
 1. In a 3D viewport press N, open the BlenderCam tab and press Start.
 2. Scan the code with the app. Both devices must be on the same network.
-3. Move. The round arrow returns the camera to where it started.
+3. Move.
 
 **Controls**
 
@@ -33,12 +32,21 @@ Choose your device and run.
 - **Lens:** tap a focal length, or drag across them to zoom smoothly. Zooms are part of the take.
 - **Lock:** keeps the camera in place while it still pans, tilts and rolls. Unlocking carries on from
   there.
-- **Microphone:** records sound with the take.
+- **Movement:** scales how far you travel, from 0.05× for miniatures to 50× for flying over a city. At
+  10×, walking 1 ft moves the camera 10 ft. Turning is never scaled. Smoothing steadies the camera, and
+  makes it follow a little later.
+- **Focus:** tap the picture to focus there. Focus pulls and aperture changes are part of the take. The
+  blur shows in Blender's camera view and in renders, but not in the app's live view.
+- **Spots:** return to the starting position, or save places in the scene to jump back to. Spots are
+  stored in the .blend file.
+- **Camera name:** switches between the scene's cameras.
+- **Settings:** sound, countdown, grid, level, safe areas, frame shapes, viewport shading and picture
+  quality.
 
 **Takes**
 
-Each take becomes its own camera action with a matching sound strip in the Video Sequencer. Pick one in
-the BlenderCam tab to use it. Playing a take stops the device from moving the camera, and turning off
+Each take becomes its own camera action with a matching sound strip in the Video Sequencer. Use the
+app's take browser to play, star, rename, delete or switch takes, or pick one in the BlenderCam tab. Playing a take stops the device from moving the camera, and turning off
 Follow Device lets you scrub or edit it.
 
 The device keeps every take until Blender confirms it. If the connection drops, keep filming: the take
@@ -50,7 +58,9 @@ The live view uses the viewport's shading. Cycles can't be streamed, so use Soli
 Preview, or Rendered with EEVEE.
 
 The pairing code gives control of the scene camera, so don't share it. Unpair All Devices replaces it.
-Motion and video travel unencrypted over your local network.
+Every message is
+signed, so others on the network can't take over or alter a connection, but motion, video and sound aren't
+encrypted, so they could be watched. Use a network you trust, or a VPN.
 
 ## Tests
 

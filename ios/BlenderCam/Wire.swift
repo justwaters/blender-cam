@@ -4,7 +4,7 @@ import simd
 
 /// Wire format shared with the Blender add-on. See docs/protocol.md.
 enum Wire {
-    static let version = 2
+    static let version = 3
     static let maxInbound = 8 << 20
 
     enum Kind: UInt8 { case json = 1, pose, video, ack, chunk }
@@ -17,8 +17,8 @@ enum Wire {
         return data
     }
 
-    static func pack(json: [String: Any]) -> Data {
-        pack(.json, (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8))
+    static func encode(_ json: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
     }
 
     static func mac(token: String, role: String, _ first: String, _ second: String) -> String {
@@ -28,7 +28,46 @@ enum Wire {
     }
 }
 
+/// Signs or checks one direction of a session. The counter makes a changed, dropped, repeated or
+/// reordered message fail, so nobody on the network can alter a paired connection.
+struct Signer {
+    static let tagSize = 16
+    private let key: SymmetricKey
+    private var counter: UInt64 = 0
+
+    init(token: String, role: String, serverNonce: String, clientNonce: String) {
+        key = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(
+            for: Data("\(role)|\(serverNonce)|\(clientNonce)".utf8), using: SymmetricKey(data: Data(token.utf8)))))
+    }
+
+    private mutating func code(_ kind: UInt8) -> HMAC<SHA256> {
+        var code = HMAC<SHA256>(key: key)
+        withUnsafeBytes(of: counter.bigEndian) { code.update(data: Data($0)) }
+        code.update(data: Data([kind]))
+        counter += 1
+        return code
+    }
+
+    mutating func sign(_ kind: Wire.Kind, _ payload: Data) -> Data {
+        var code = code(kind.rawValue)
+        code.update(data: payload)
+        return payload + Data(code.finalize()).prefix(Self.tagSize)
+    }
+
+    /// The payload, or nil if the message isn't exactly what the other side sent next.
+    mutating func open(_ kind: UInt8, _ body: Data) -> Data? {
+        guard body.count >= Self.tagSize else { return nil }
+        let payload = body.dropLast(Self.tagSize)
+        var code = code(kind)
+        code.update(data: payload)
+        let difference = zip(Data(code.finalize()), body.suffix(Self.tagSize)).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) }
+        return difference == 0 ? Data(payload) : nil
+    }
+}
+
 struct Pose: Sendable, Equatable {
+    static let size = 49
+
     struct Flags: OptionSet, Sendable {
         let rawValue: UInt8
         static let realign = Flags(rawValue: 1)
@@ -38,8 +77,10 @@ struct Pose: Sendable, Equatable {
     var time: TimeInterval
     var position: SIMD3<Float>
     var rotation: simd_quatf
-    /// Focal length in mm when it changes with this pose, otherwise 0.
-    var lens: Float = 0
+    // These are 0 unless they change with this pose.
+    var lens: Float = 0      // mm
+    var focus: Float = 0     // metres
+    var aperture: Float = 0  // f-stop
     var flags: Flags = []
 
     init(time: TimeInterval, position: SIMD3<Float>, rotation: simd_quatf, lens: Float = 0, flags: Flags = []) {
@@ -56,42 +97,15 @@ struct Pose: Sendable, Equatable {
     }
 
     var payload: Data {
-        var data = Data(capacity: 41)
+        var data = Data(capacity: Self.size)
         withUnsafeBytes(of: time.bitPattern.littleEndian) { data.append(contentsOf: $0) }
         for value in [position.x, position.y, position.z,
-                      rotation.real, rotation.imag.x, rotation.imag.y, rotation.imag.z, lens] {
+                      rotation.real, rotation.imag.x, rotation.imag.y, rotation.imag.z,
+                      lens, focus, aperture] {
             withUnsafeBytes(of: value.bitPattern.littleEndian) { data.append(contentsOf: $0) }
         }
         data.append(flags.rawValue)
         return data
-    }
-}
-
-/// Tripod mode. Holds the reported position still, and on release carries on from there instead of
-/// jumping to wherever the device has been carried in the meantime.
-struct PositionLock: Sendable {
-    private(set) var isOn = false
-    private var offset = SIMD3<Float>.zero
-    private var held: SIMD3<Float>?
-
-    mutating func set(_ on: Bool) {
-        isOn = on
-        if !on { held = nil }
-    }
-
-    /// Tracking restarted with a new origin.
-    mutating func reset() {
-        offset = .zero
-        held = nil
-    }
-
-    mutating func apply(_ position: SIMD3<Float>) -> SIMD3<Float> {
-        if isOn {
-            let held = held ?? position - offset
-            self.held = held
-            offset = position - held
-        }
-        return position - offset
     }
 }
 

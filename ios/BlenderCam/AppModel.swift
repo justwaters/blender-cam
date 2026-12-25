@@ -1,7 +1,7 @@
 import AVFoundation
 import Observation
 import SwiftUI
-import Synchronization
+import os
 
 enum StreamQuality: String, CaseIterable, Identifiable, Sendable {
     case low, medium, high
@@ -29,12 +29,33 @@ final class AppModel {
     private(set) var lastProblem: String?
     var offered: Pairing?
 
-    enum Recording: Equatable { case off, starting, on(since: Date) }
+    enum Recording: Equatable { case off, countdown(Int), starting, on(since: Date) }
     private(set) var recording = Recording.off
     private(set) var connectionLost = false
+    private(set) var isBlenderBusy = false
     private(set) var takesToSend = 0
     private(set) var notice: String?
     private(set) var lens: Double?
+    private(set) var library = Library()
+    private(set) var pictureAspect = 16.0 / 9
+    private(set) var roll = 0.0
+    private(set) var focusPoint: CGPoint?
+    var guides = Guides.load() {
+        didSet {
+            guides.save()
+            poses.setLevel(guides.level)
+        }
+    }
+    /// How far the camera travels for each metre the device does.
+    var movementScale = UserDefaults.standard.object(forKey: "movementScale") as? Double ?? 1 {
+        didSet { UserDefaults.standard.set(movementScale, forKey: "movementScale"); updateMovement() }
+    }
+    var smoothing = UserDefaults.standard.double(forKey: "smoothing") {
+        didSet { UserDefaults.standard.set(smoothing, forKey: "smoothing"); updateMovement() }
+    }
+    var countdown = UserDefaults.standard.integer(forKey: "countdown") {
+        didSet { UserDefaults.standard.set(countdown, forKey: "countdown") }
+    }
     var isLocked = false { didSet { tracker?.setLocked(isLocked) } }
     var recordsAudio = UserDefaults.standard.object(forKey: "recordsAudio") as? Bool ?? true {
         didSet { UserDefaults.standard.set(recordsAudio, forKey: "recordsAudio") }
@@ -56,6 +77,10 @@ final class AppModel {
     @ObservationIgnored private var recorder: TakeRecorder?
     /// Takes handed to the current connection, whether or not Blender has answered yet.
     @ObservationIgnored private var queued: Set<String> = []
+    @ObservationIgnored private var countdownTask: Task<Void, Never>?
+    @ObservationIgnored private var focusTask: Task<Void, Never>?
+    @ObservationIgnored private var apertureTouched = Date.distantPast
+    @ObservationIgnored private let beeper = Beeper()
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var lensTouched = Date.distantPast
     @ObservationIgnored private var tracker: Tracker?
@@ -138,10 +163,12 @@ final class AppModel {
     private func disconnect() {
         dropLink()
         connectionLost = false
+        isBlenderBusy = false
         lens = nil
         tracker?.stop()
         tracker = nil
         scene = SceneState()
+        library = Library()
         hasPicture = false
         picture.contents = nil
         UIApplication.shared.isIdleTimerDisabled = false
@@ -161,6 +188,15 @@ final class AppModel {
             scene = state
             // While the user is zooming, Blender's replies lag behind their finger.
             if Date.now.timeIntervalSince(lensTouched) > 0.7 { lens = state.lens }
+            if Date.now.timeIntervalSince(apertureTouched) > 0.7 { aperture = state.fstop }
+        case .library(let new):
+            library = new
+        case .focus(let pull):
+            tracker?.pullFocus(pull)
+        case .busy(let busy):
+            isBlenderBusy = busy
+        case .notice(let text):
+            show(notice: text)
         case .frame(let image, let delay):
             show(image, delay: delay)
         case .recording(let take, let header):
@@ -202,6 +238,8 @@ final class AppModel {
         CATransaction.setDisableActions(true)
         picture.contents = image
         CATransaction.commit()
+        let aspect = Double(image.width) / Double(max(1, image.height))
+        if abs(aspect - pictureAspect) > 0.01 { pictureAspect = aspect }
         if !hasPicture {
             hasPicture = true
             #if DEBUG
@@ -239,7 +277,8 @@ final class AppModel {
 
     func toggleRecording() {
         switch recording {
-        case .off: startRecording()
+        case .off: beginCountdown()
+        case .countdown: cancelRecording(nil)
         case .starting: break
         case .on:
             let reconnect = connectionLost
@@ -248,8 +287,26 @@ final class AppModel {
         }
     }
 
+    private var canRecord: Bool { link != nil && hasPicture && tracking != .starting && library.playing == nil }
+
+    private func beginCountdown() {
+        guard canRecord else { return }
+        guard countdown > 0 else { return startRecording() }
+        recording = .countdown(countdown)
+        countdownTask = Task {
+            for left in stride(from: countdown, to: 0, by: -1) {
+                recording = .countdown(left)
+                beeper.beep(high: left == 1)
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+            }
+            recording = .off
+            startRecording()
+        }
+    }
+
     private func startRecording() {
-        guard link != nil, hasPicture, tracking != .starting else { return }
+        guard canRecord else { return }
         recording = .starting
         let wantsAudio = recordsAudio, attempt = attempt
         Task {
@@ -295,6 +352,8 @@ final class AppModel {
     }
 
     private func cancelRecording(_ reason: String?) {
+        countdownTask?.cancel()
+        countdownTask = nil
         poses.setRecorder(nil)
         if let recorder {
             recorder.finish()
@@ -323,6 +382,46 @@ final class AppModel {
         }
     }
 
+    // MARK: Takes, spots and cameras. Blender does the work and sends back a new library.
+
+    func play(_ take: Library.Take) { link?.request(["t": "take-play", "take": take.id]) }
+    func stopPlaying() { if let id = library.playing { link?.request(["t": "take-stop", "take": id]) } }
+    func use(_ take: Library.Take) { link?.request(["t": "take-use", "take": take.id]) }
+    func star(_ take: Library.Take) { link?.request(["t": "take-star", "take": take.id, "on": !take.star]) }
+    func rename(_ take: Library.Take, to name: String) { link?.request(["t": "take-rename", "take": take.id, "name": name]) }
+    func delete(_ take: Library.Take) { link?.request(["t": "take-delete", "take": take.id]) }
+    func saveSpot() { link?.request(["t": "spot-save"]) }
+    func go(to spot: Library.Spot) { link?.request(["t": "spot-go", "id": spot.id]) }
+    func delete(_ spot: Library.Spot) { link?.request(["t": "spot-delete", "id": spot.id]) }
+    func useCamera(_ name: String) { link?.request(["t": "camera", "name": name]) }
+    func setShading(_ value: String) { link?.request(["t": "shading", "value": value]) }
+
+    // MARK: Focus
+
+    private(set) var aperture: Double?
+    static let apertureRange = 0.5...22.0
+
+    /// `point` runs from 0 to 1 across the picture. Blender answers with the distance to pull to.
+    func focus(at point: CGPoint) {
+        // Blender ignores requests during a take, except this one.
+        link?.request(["t": "focus", "x": point.x, "y": point.y])
+        focusPoint = point
+        focusTask?.cancel()
+        focusTask = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { focusPoint = nil }
+        }
+    }
+
+    func setDepthOfField(_ on: Bool) { link?.request(["t": "dof", "on": on]) }
+
+    func setAperture(_ stop: Double) {
+        let value = min(max(stop, Self.apertureRange.lowerBound), Self.apertureRange.upperBound)
+        aperture = value
+        apertureTouched = .now
+        tracker?.setAperture(Float(value))
+    }
+
     // MARK: Lens
 
     static let lensRange = 12.0...200.0
@@ -342,9 +441,13 @@ final class AppModel {
             onStatus: { [weak self] status in Task { @MainActor in self?.tracking = status } })
         self.tracker = tracker
         tracker.setLocked(isLocked)
+        updateMovement()
+        poses.setLevel(guides.level) { [weak self] roll in Task { @MainActor in self?.roll = roll } }
         updateOrientation()
         tracker.start()
     }
+
+    private func updateMovement() { tracker?.setMovement(scale: movementScale, smoothing: smoothing) }
 
     /// Ignored during a take, where it would show up as a sudden roll.
     func updateOrientation() {
@@ -357,13 +460,55 @@ final class AppModel {
 
 /// Lets poses go straight from the tracking queue to the network and disk without the main thread.
 private final class PoseRouter: Sendable {
-    private struct Targets { var link: Link?; var recorder: TakeRecorder? }
-    private let targets = Mutex(Targets())
+    private struct Targets: Sendable {
+        var link: Link?
+        var recorder: TakeRecorder?
+        var levelOn = false
+        var onRoll: (@Sendable (Double) -> Void)?
+        var count = 0
+    }
+    private let targets = OSAllocatedUnfairLock(initialState: Targets())
+    func setLevel(_ on: Bool, onRoll: (@Sendable (Double) -> Void)? = nil) {
+        targets.withLock {
+            $0.levelOn = on
+            if let onRoll { $0.onRoll = onRoll }
+        }
+    }
     func setLink(_ link: Link?) { targets.withLock { $0.link = link } }
     func setRecorder(_ recorder: TakeRecorder?) { targets.withLock { $0.recorder = recorder } }
     func send(_ pose: Pose) {
-        let now = targets.withLock { $0 }
+        let now = targets.withLock { $0.count += 1; return $0 }
         now.recorder?.append(pose)
         now.link?.send(pose)
+        if now.levelOn, now.count % 3 == 0 {
+            let right = pose.rotation.act([1, 0, 0]), up = pose.rotation.act([0, 1, 0])
+            now.onRoll?(Double(atan2(right.y, up.y)) * 180 / .pi)
+        }
+    }
+}
+
+/// Countdown beeps, made here so the app needs no sound files.
+@MainActor
+private final class Beeper {
+    private var players: [Bool: AVAudioPlayer] = [:]
+
+    func beep(high: Bool) {
+        try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        if players[high] == nil { players[high] = try? AVAudioPlayer(data: Self.tone(high ? 1320 : 880)) }
+        players[high]?.play()
+    }
+
+    private static func tone(_ frequency: Double) -> Data {
+        let rate = 44100, count = rate / 10
+        var data = Data()
+        func add<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        data.append(contentsOf: "RIFF".utf8); add(UInt32(36 + count * 2)); data.append(contentsOf: "WAVEfmt ".utf8)
+        add(UInt32(16)); add(UInt16(1)); add(UInt16(1)); add(UInt32(rate)); add(UInt32(rate * 2)); add(UInt16(2)); add(UInt16(16))
+        data.append(contentsOf: "data".utf8); add(UInt32(count * 2))
+        for i in 0..<count {
+            let fade = min(1, Double(min(i, count - i)) / 400)  // Avoids clicks at the ends.
+            add(Int16(9000 * fade * sin(2 * .pi * frequency * Double(i) / Double(rate))))
+        }
+        return data
     }
 }

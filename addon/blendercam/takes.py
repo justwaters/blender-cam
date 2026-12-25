@@ -13,7 +13,11 @@ from mathutils import Matrix
 from . import motion, protocol as P
 
 KEY = "blendercam_take"  # Custom property marking the actions and strips that belong to a take.
-SAMPLE = np.dtype([("time", "<f8"), ("pos", "<f4", 3), ("rot", "<f4", 4), ("lens", "<f4"), ("flags", "u1")])
+SAMPLE = np.dtype([("time", "<f8"), ("pos", "<f4", 3), ("rot", "<f4", 4), ("lens", "<f4"),
+                   ("focus", "<f4"), ("fstop", "<f4"), ("flags", "u1")])
+# What app 0.2 recorded, in case a take was still waiting to be sent when the app was updated.
+SAMPLE_V2 = np.dtype([("time", "<f8"), ("pos", "<f4", 3), ("rot", "<f4", 4), ("lens", "<f4"), ("flags", "u1")])
+OPTICS = ("lens", "focus", "fstop")
 
 
 @dataclass
@@ -25,6 +29,7 @@ class Upload:
     audio_path: str
     audio_start: float
     audio_rate: int
+    stride: int = 0
 
     def discard(self):
         for path in (self.motion_path, self.audio_path):
@@ -47,7 +52,8 @@ def find(take):
 
 
 def next_name():
-    used = [int(m[1]) for a in bpy.data.actions if (m := re.match(r"Take (\d+)", a.name))]
+    used = [a.get("blendercam_number", 0) for a in bpy.data.actions]  # Survives renaming.
+    used += [int(m[1]) for a in bpy.data.actions if (m := re.match(r"Take (\d+)", a.name))]
     return f"Take {max(used, default=0) + 1:03d}"
 
 
@@ -65,13 +71,44 @@ def activate(scene, action):
         raise ValueError("The scene has no active camera")
     camera.rotation_mode = action["blendercam_rotation_mode"]
     assign(camera, action)
-    lens = next((a for a in bpy.data.actions
-                 if a.get(KEY) == action[KEY] and a.get("blendercam_kind") == "lens"), None)
+    lens = lens_action(action)
     if lens:
         assign(camera.data, lens)
+    if "blendercam_dof" in action:
+        camera.data.dof.use_dof = bool(action["blendercam_dof"])
+        if action["blendercam_dof"]:
+            camera.data.dof.focus_object = None
     for strip in strips(scene):
         if KEY in strip:
             strip.mute = strip[KEY] != action[KEY]
+
+
+def lens_action(action):
+    return next((a for a in bpy.data.actions
+                 if a.get(KEY) == action[KEY] and a.get("blendercam_kind") == "lens"), None)
+
+
+def rename(scene, action, name):
+    name = " ".join(str(name).split())[:50]
+    if not name:
+        return
+    lens = lens_action(action)
+    action.name = name
+    if lens:
+        lens.name = action.name + " Lens"
+    for strip in strips(scene):
+        if strip.get(KEY) == action[KEY]:
+            strip.name = action.name
+
+
+def delete(scene, action):
+    """Removes a take from the .blend. Its sound file stays on disk, so undo can bring it back."""
+    for strip in [s for s in strips(scene) if s.get(KEY) == action[KEY]]:
+        strips(scene).remove(strip)
+    lens = lens_action(action)
+    if lens:
+        bpy.data.actions.remove(lens)
+    bpy.data.actions.remove(action)
 
 
 def strips(scene, create=False):
@@ -106,20 +143,21 @@ def new_curves(name, owner, id_type, channels, frames):
 
 
 def replay(samples, header):
-    """World matrix and lens for every sample, applying restarts the way the live view did."""
+    """World matrix and optics for every sample, applying restarts the way the live view did."""
     units = header["units"]
     aligner = motion.Aligner()
     aligner.offset = Matrix([header["offset"][i:i + 4] for i in range(0, 16, 4)])
-    lens = header["lens"]
-    times, locations, rotations, lenses = [], [], [], []
+    now = [float(header.get(key) or 0) for key in OPTICS]
+    times, locations, rotations, optics = [], [], [], []
     result = None
     for s in samples:
         pose = motion.pose_matrix(*map(float, s["pos"]), *map(float, s["rot"]))
         # Flags up to the first recorded pose are already part of the offset.
         if s["flags"] & P.FLAG_REALIGN and result is not None and s["time"] > header["time"]:
             aligner.align(result, pose, units)
-        if s["lens"] > 0:
-            lens = float(s["lens"])
+        for i, key in enumerate(OPTICS):
+            if key in samples.dtype.names and s[key] > 0:
+                now[i] = float(s[key])
         result = aligner.apply(pose, units)
         rotation = result.to_quaternion()
         if rotations:
@@ -127,8 +165,8 @@ def replay(samples, header):
         times.append(float(s["time"]))
         locations.append(result.translation.copy())
         rotations.append(rotation)
-        lenses.append(lens)
-    return np.array(times), locations, rotations, np.array(lenses)
+        optics.append(tuple(now))
+    return np.array(times), locations, rotations, np.array(optics)
 
 
 def build(scene, upload):
@@ -142,7 +180,8 @@ def build(scene, upload):
         raise ValueError("The scene has no active camera")
 
     raw = np.fromfile(upload.motion_path, dtype=np.uint8)
-    samples = raw[:raw.size // SAMPLE.itemsize * SAMPLE.itemsize].view(SAMPLE)
+    sample = SAMPLE if upload.stride == SAMPLE.itemsize else SAMPLE_V2
+    samples = raw[:raw.size // sample.itemsize * sample.itemsize].view(sample)
     samples = samples[np.isfinite(samples["time"])]
     samples = samples[np.argsort(samples["time"], kind="stable")]
     # Keep one sample before the start so the first frame can be interpolated.
@@ -151,7 +190,7 @@ def build(scene, upload):
     if len(samples) < 2 or samples["time"][-1] <= header["time"]:
         raise ValueError("The take is too short")
 
-    times, locations, rotations, lenses = replay(samples, header)
+    times, locations, rotations, optics = replay(samples, header)
     count = int((times[-1] - header["time"]) * header["fps"]) + 1
     frames = np.arange(count) + header["frame"]
     wanted = header["time"] + np.arange(count) / header["fps"]
@@ -187,12 +226,22 @@ def build(scene, upload):
     channels = [("location", i, location_keys[:, i]) for i in range(3)]
     channels += [(path, i, rotation_keys[:, i]) for i in range(rotation_keys.shape[1])]
     action = new_curves(name, camera, "OBJECT", channels, frames)
-    lens_keys = lenses[after - 1] + (lenses[after] - lenses[after - 1]) * blend
-    lens_frames = frames
-    if np.ptp(lens_keys) < 1e-4:
-        lens_keys, lens_frames = lens_keys[:1], frames[:1]
-    lens_action = new_curves(name + " Lens", camera.data, "CAMERA", [("lens", 0, lens_keys)], lens_frames)
-    for item, kind in ((action, "camera"), (lens_action, "lens")):
+    # Optics start at 0 when unknown. Use the first real value until then, not a ramp from 0.
+    for column in optics.T:
+        known = np.flatnonzero(column > 0)
+        if known.size:
+            column[:known[0]] = column[known[0]]
+    optics[:, 1] *= header["units"]
+    keys = optics[after - 1] + (optics[after] - optics[after - 1]) * blend[:, None]
+    uses_dof = bool(header.get("dof") or (optics[:, 1] > 0).any())
+    channels = [("lens", 0, keys[:, 0])]
+    if uses_dof:
+        channels += [(path, 0, keys[:, i]) for i, path in
+                     ((1, "dof.focus_distance"), (2, "dof.aperture_fstop")) if keys[0, i] > 0]
+    optics_action = new_curves(name + " Lens", camera.data, "CAMERA", channels, frames)
+    action["blendercam_dof"] = uses_dof
+    action["blendercam_number"] = int(name.split()[-1])
+    for item, kind in ((action, "camera"), (optics_action, "lens")):
         item[KEY] = upload.take
         item["blendercam_kind"] = kind
     action["blendercam_camera"] = camera.name

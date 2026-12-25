@@ -1,5 +1,5 @@
 import ARKit
-import Synchronization
+import os
 
 enum TrackingStatus: Equatable, Sendable {
     case starting, good, limited(String), failed(String)
@@ -11,23 +11,29 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
         var orientation = UIInterfaceOrientation.landscapeRight
         var flags: Pose.Flags = .realign
         var status = TrackingStatus.starting
-        var lock = PositionLock()
+        var rig = MotionRig()
         var lens: Float = 0
+        var aperture: Float = 0
+        var pull: FocusPull?
 
         /// Everything the user controls gets applied here, so the live view and the take agree.
-        mutating func finish(_ pose: Pose) -> Pose {
-            var pose = pose
+        mutating func finish(_ raw: Pose) -> Pose {
+            if flags.contains(.realign) { rig.reset() }
+            var pose = rig.apply(raw)
             pose.flags = flags
             pose.lens = lens
-            if flags.contains(.realign) { lock.reset() }
-            pose.position = lock.apply(pose.position)
-            flags = []
-            lens = 0
+            pose.aperture = aperture
+            if var pull {
+                let (distance, done) = pull.distance(at: raw.time)
+                pose.focus = distance
+                self.pull = done ? nil : pull
+            }
+            (flags, lens, aperture) = ([], 0, 0)
             return pose
         }
     }
 
-    private let shared = Mutex(Shared())
+    private let shared = OSAllocatedUnfairLock(initialState: Shared())
     private let onPose: @Sendable (Pose) -> Void
     private let onStatus: @Sendable (TrackingStatus) -> Void
     @MainActor private let session = ARSession()
@@ -67,7 +73,18 @@ final class Tracker: NSObject, ARSessionDelegate, Sendable {
 
     func recenter() { shared.withLock { _ = $0.flags.insert(.recenter) } }
 
-    func setLocked(_ on: Bool) { shared.withLock { $0.lock.set(on) } }
+    func setLocked(_ on: Bool) { shared.withLock { $0.rig.isLocked = on } }
+
+    func setMovement(scale: Double, smoothing: Double) {
+        shared.withLock {
+            $0.rig.scale = scale
+            $0.rig.smoothing = smoothing
+        }
+    }
+
+    func setAperture(_ stop: Float) { shared.withLock { $0.aperture = stop } }
+
+    func pullFocus(_ pull: FocusPull) { shared.withLock { $0.pull = pull } }
 
     func setLens(_ millimeters: Float) { shared.withLock { $0.lens = millimeters } }
 

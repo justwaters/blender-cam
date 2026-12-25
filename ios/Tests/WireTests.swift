@@ -18,10 +18,10 @@ func rejectsBadLinks(link: String) {
 }
 
 @Test func poseMatchesPythonLayout() {
-    // struct.pack("<d8fB", 1.5, 1, 2, 3, 1, 0, 0, 0, 50, 2).hex()
+    // struct.pack("<d10fB", 1.5, 1, 2, 3, 1, 0, 0, 0, 50, 0, 0, 2).hex()
     let pose = Pose(time: 1.5, position: [1, 2, 3], rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), lens: 50, flags: .recenter)
     let hex = pose.payload.map { String(format: "%02x", $0) }.joined()
-    #expect(hex == "000000000000f83f0000803f00000040000040400000803f0000000000000000000000000000484202")
+    #expect(hex == "000000000000f83f0000803f00000040000040400000803f00000000000000000000000000004842000000000000000002")
 }
 
 @Test func readsVideoHeader() throws {
@@ -32,17 +32,58 @@ func rejectsBadLinks(link: String) {
     #expect(frame.jpeg == Data([0xff, 0xd8]))
 }
 
-@Test func lockHoldsThenContinuesWithoutJumping() {
-    var lock = PositionLock()
-    #expect(lock.apply([1, 0, 0]) == [1, 0, 0])
-    lock.set(true)
-    #expect(lock.apply([1, 0, 0]) == [1, 0, 0])
-    #expect(lock.apply([5, 0, 2]) == [1, 0, 0])
-    lock.set(false)
-    #expect(lock.apply([5, 0, 2]) == [1, 0, 0])
-    #expect(lock.apply([6, 0, 2]) == [2, 0, 0])
-    lock.set(true)
-    #expect(lock.apply([9, 0, 2]) == [5, 0, 0])
+private func pose(_ x: Float, at time: TimeInterval = 0) -> Pose {
+    Pose(time: time, position: [x, 0, 0], rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1))
+}
+
+@Test func lockAndScaleNeverJump() {
+    var rig = MotionRig()
+    #expect(rig.apply(pose(1)).position.x == 1)
+    rig.isLocked = true
+    #expect(rig.apply(pose(5)).position.x == 1)
+    rig.isLocked = false
+    #expect(rig.apply(pose(5)).position.x == 1)
+    #expect(rig.apply(pose(6)).position.x == 2)
+    rig.scale = 10
+    #expect(rig.apply(pose(6)).position.x == 2)
+    #expect(rig.apply(pose(7)).position.x == 12)
+    #expect(rig.apply(pose(6)).position.x == 2)
+}
+
+@Test func smoothingRemovesShakeAndStillArrives() {
+    var rig = MotionRig()
+    rig.smoothing = 0.6
+    var largest: Float = 0
+    for i in 0..<120 { largest = max(largest, abs(rig.apply(pose(i % 2 == 0 ? 0 : 0.01, at: Double(i) / 60)).position.x - 0.005)) }
+    #expect(largest < 0.006)
+    var last: Float = 0
+    for i in 120..<360 { last = rig.apply(pose(1, at: Double(i) / 60)).position.x }
+    #expect(abs(last - 1) < 0.001)
+}
+
+@Test func focusPullEndsOnTarget() {
+    var pull = FocusPull(from: 1, to: 4)
+    #expect(pull.distance(at: 10).0 == 1)
+    let middle = pull.distance(at: 10 + FocusPull.duration / 2)
+    #expect(abs(middle.0 - 2) < 0.01 && !middle.done)
+    let end = pull.distance(at: 11)
+    #expect(abs(end.0 - 4) < 0.001 && end.done)
+}
+
+@Test func signaturesMatchPythonAndCatchTampering() {
+    // protocol.Signer("t" * 32, "app-messages", "a", "b").pack(1, b"hi")
+    var signer = Signer(token: String(repeating: "t", count: 32), role: "app-messages", serverNonce: "a", clientNonce: "b")
+    var checker = signer
+    let first = signer.sign(.json, Data("hi".utf8)), second = signer.sign(.json, Data("hi".utf8))
+    #expect(first.map { String(format: "%02x", $0) }.joined() == "68690482503c155845fe341c15d060e9e9f2")
+    #expect(first != second)
+    #expect(checker.open(1, first) == Data("hi".utf8))
+    #expect(checker.open(1, first) == nil)  // Repeated
+    var altered = second
+    altered[0] ^= 1
+    var fresh = Signer(token: String(repeating: "t", count: 32), role: "app-messages", serverNonce: "a", clientNonce: "b")
+    _ = fresh.open(1, first)
+    #expect(fresh.open(1, altered) == nil)
 }
 
 @Test func recorderKeepsAudioInSyncAcrossGaps() throws {
@@ -53,7 +94,7 @@ func rejectsBadLinks(link: String) {
     recorder.write([Int16](repeating: 1, count: 1000), at: 10, rate: 1000)
     recorder.write([Int16](repeating: 2, count: 1000), at: 12, rate: 1000)
     recorder.finish()
-    #expect(try Data(contentsOf: recorder.take.motionFile).count == 41)
+    #expect(try Data(contentsOf: recorder.take.motionFile).count == Pose.size)
     let audio = try Data(contentsOf: recorder.take.audioFile)
     #expect(audio.count == 6000)
     #expect(audio[3998] == 0 && audio[4000] == 2)
